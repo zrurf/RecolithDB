@@ -10,7 +10,7 @@ use recolith_common::BackendId;
 use recolith_server::{
     BootstrapError, Config, ConfigError, DocumentStore, MetricsSnapshot, ServerConfig,
     ServerMetrics, StorageSettings, WorkflowExecution, load_bootstrap, migration_in_progress,
-    run_ttl_reaper, serve_with_shutdown,
+    run_auto_backups, run_ttl_reaper, serve_with_shutdown,
 };
 use thiserror::Error;
 use tokio::net::TcpListener;
@@ -155,6 +155,22 @@ async fn run_backend<B: StorageBackend>(
         config.ttl.batch_size,
         Arc::clone(&metrics),
     ));
+    let mut auto_backup_scheduler = None;
+    if let Some(directory) = &config.backup.directory {
+        let auto_backups = tokio::spawn(run_auto_backups(
+            Arc::clone(&store),
+            directory.clone(),
+            config.backup.auto_interval_secs,
+            config.backup.auto_keep,
+            Arc::clone(&metrics),
+        ));
+        tracing::info!(
+            interval_secs = config.backup.auto_interval_secs,
+            keep = config.backup.auto_keep,
+            "automatic backup scheduler running"
+        );
+        auto_backup_scheduler = Some(auto_backups);
+    }
 
     let result = serve_with_shutdown(listener, server_config, store, async {
         if let Err(error) = tokio::signal::ctrl_c().await {
@@ -164,6 +180,9 @@ async fn run_backend<B: StorageBackend>(
     .await;
     metrics_logger.abort();
     ttl_reaper.abort();
+    if let Some(scheduler) = auto_backup_scheduler {
+        scheduler.abort();
+    }
 
     log_metrics(&metrics.snapshot());
     result?;

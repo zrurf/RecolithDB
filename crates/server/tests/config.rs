@@ -36,6 +36,8 @@ bootstrap = "catalog.toml"
 
 [backup]
 directory = "backups"
+auto_interval_secs = 60
+auto_keep = 3
 
 [ttl]
 sweep_interval_secs = 5
@@ -71,6 +73,8 @@ step_timeout_ms = 2500
         config.backup.directory.as_ref().expect("backup directory"),
         &dir.join("backups")
     );
+    assert_eq!(config.backup.auto_interval_secs, 60);
+    assert_eq!(config.backup.auto_keep, 3);
     assert_eq!(config.ttl.sweep_interval_secs, 5);
     assert_eq!(config.ttl.batch_size, 25);
     assert_eq!(config.observability.slow_query_threshold_ms, 100);
@@ -275,6 +279,8 @@ backend = "memory"
 
 [backup]
 directory = "backups"
+auto_interval_secs = 60
+auto_keep = 3
 "#,
     )
     .expect("write config");
@@ -395,6 +401,29 @@ local_backend_id = 7
 
     let config = Config::load(&config_path).expect("load config");
     assert_eq!(config.placement.local_backend_id, 7);
+
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn backup_auto_settings_default_to_disabled() {
+    let dir = temp_dir("backup-default");
+    let config_path = dir.join("recolith.toml");
+    fs::write(
+        &config_path,
+        r#"
+[server]
+listen = "127.0.0.1:7420"
+
+[storage]
+backend = "memory"
+"#,
+    )
+    .expect("write config");
+
+    let config = Config::load(&config_path).expect("load config");
+    assert_eq!(config.backup.auto_interval_secs, 0);
+    assert_eq!(config.backup.auto_keep, 5);
 
     let _ = fs::remove_dir_all(dir);
 }

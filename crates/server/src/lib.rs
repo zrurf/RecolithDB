@@ -35,5 +35,5 @@ pub use offline_migration::{
     DEFAULT_MIGRATION_BATCH, MigrationBatch, MigrationStats, OfflineMigration,
     OfflineMigrationError, migration_in_progress,
 };
-pub use reaper::run_ttl_reaper;
+pub use reaper::{run_auto_backups, run_ttl_reaper};
 pub use workflow::{MAX_WORKFLOW_ID_LEN, MAX_WORKFLOW_STEPS, WorkflowError};

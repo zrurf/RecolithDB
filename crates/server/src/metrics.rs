@@ -78,6 +78,10 @@ pub struct MetricsSnapshot {
     pub bucket_ops: u64,
     /// DESCRIBE_CLUSTER requests.
     pub cluster_describes: u64,
+    /// Automatic backups written by the scheduler.
+    pub auto_backups: u64,
+    /// Automatic backup failures.
+    pub auto_backup_errors: u64,
     /// PING latency.
     pub ping_latency: LatencySnapshot,
     /// DOC_GET latency.
@@ -212,6 +216,8 @@ pub struct ServerMetrics {
     workflows_failed: AtomicU64,
     bucket_ops: AtomicU64,
     cluster_describes: AtomicU64,
+    auto_backups: AtomicU64,
+    auto_backup_errors: AtomicU64,
     latency: OperationLatency,
 }
 
@@ -297,6 +303,16 @@ impl ServerMetrics {
         histogram.observe(duration);
     }
 
+    /// Records one automatic backup written.
+    pub fn auto_backup(&self) {
+        self.auto_backups.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Records one automatic backup failure.
+    pub fn auto_backup_error(&self) {
+        self.auto_backup_errors.fetch_add(1, Ordering::Relaxed);
+    }
+
     /// Records an error response.
     pub fn error(&self) {
         self.errors.fetch_add(1, Ordering::Relaxed);
@@ -362,6 +378,8 @@ impl ServerMetrics {
             workflows_failed: self.workflows_failed.load(Ordering::Relaxed),
             bucket_ops: self.bucket_ops.load(Ordering::Relaxed),
             cluster_describes: self.cluster_describes.load(Ordering::Relaxed),
+            auto_backups: self.auto_backups.load(Ordering::Relaxed),
+            auto_backup_errors: self.auto_backup_errors.load(Ordering::Relaxed),
             ping_latency: self.latency.ping.snapshot(),
             document_read_latency: self.latency.document_read.snapshot(),
             document_write_latency: self.latency.document_write.snapshot(),

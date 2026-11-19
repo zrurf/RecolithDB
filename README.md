@@ -208,6 +208,8 @@ cargo run -p recolith-cli --bin recolith -- --token "$RECOLITH_TOKEN" backup gam
 
 The server creates the directory at startup when it is missing. `BACKUP` requires global admin permission on `*/*`, rejects path separators and existing files, and does not block reads or writes while the snapshot is written. The resulting file uses the same format as offline backups and can be checked with the offline tool.
 
+`[backup].auto_interval_secs` schedules automatic backups under the same locks (default `0`, disabled); files are named `auto-<unix-micros>` and `[backup].auto_keep` (default `5`) prunes the oldest ones. Manual backups and unrelated files in the directory are never pruned.
+
 Offline backup and restore still require the server to be stopped:
 
 ```text

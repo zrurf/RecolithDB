@@ -51,6 +51,7 @@ required-features = ["backend-fjall"]
 [dev-dependencies]
 recolith-backend-fjall.workspace = true
 recolith-testkit.workspace = true
+tokio = { workspace = true, features = ["test-util"] }
 
 [lints]
 workspace = true

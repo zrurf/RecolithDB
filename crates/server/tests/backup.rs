@@ -179,3 +179,91 @@ fn backup_streams_large_entry_sets() {
 
     let _ = fs::remove_dir_all(dir);
 }
+
+#[tokio::test(start_paused = true)]
+async fn automatic_backups_write_and_prune() {
+    use recolith_catalog::Catalog;
+    use recolith_common::{BucketId, KeyspaceId, SchemaId, SchemaVersion};
+    use recolith_model::{Bucket, BucketPolicy, Keyspace};
+    use recolith_server::{DocumentStore, ServerMetrics, run_auto_backups};
+    use std::sync::Arc;
+
+    let dir = temp_dir("auto-backup");
+    let store = DocumentStore::new(
+        Arc::new({
+            let catalog = Catalog::new();
+            catalog
+                .create_keyspace(Keyspace::new(KeyspaceId::new(1), "game"))
+                .expect("keyspace");
+            catalog
+                .register_schema(recolith_schema::RecordSchema::new(
+                    SchemaId::new(1),
+                    SchemaVersion::new(1),
+                    "profile",
+                    vec![recolith_schema::Field::new(
+                        recolith_common::FieldId::new(1),
+                        "name",
+                        recolith_schema::Type::String,
+                        false,
+                    )],
+                ))
+                .expect("schema");
+            catalog
+                .create_bucket(
+                    KeyspaceId::new(1),
+                    Bucket::new(
+                        BucketId::new(1),
+                        "player_profile",
+                        4,
+                        BucketPolicy::Strict,
+                        SchemaId::new(1),
+                        SchemaVersion::new(1),
+                    ),
+                )
+                .expect("bucket");
+            catalog
+        }),
+        Arc::new(MemoryBackend::new()),
+    )
+    .with_backup_directory(dir.clone());
+    let metrics = Arc::new(ServerMetrics::new());
+
+    // A manual backup in the same directory must survive pruning.
+    store.backup("manual-1").expect("manual backup");
+    std::fs::write(dir.join("not-a-backup.txt"), b"keep").expect("stray file");
+
+    tokio::spawn(run_auto_backups(
+        Arc::new(store),
+        dir.clone(),
+        1,
+        2,
+        Arc::clone(&metrics),
+    ));
+
+    for _ in 0..4 {
+        tokio::time::advance(std::time::Duration::from_secs(1)).await;
+        for _ in 0..50 {
+            tokio::task::yield_now().await;
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
+
+    let snapshot = metrics.snapshot();
+    assert_eq!(snapshot.auto_backups, 4);
+    assert_eq!(snapshot.auto_backup_errors, 0);
+
+    let mut auto_files = Vec::new();
+    for entry in std::fs::read_dir(&dir).expect("read dir") {
+        let entry = entry.expect("entry");
+        let name = entry.file_name().into_string().expect("name");
+        if name.starts_with("auto-") {
+            auto_files.push(name);
+        }
+    }
+    auto_files.sort();
+    assert_eq!(auto_files.len(), 2, "retention keeps two: {auto_files:?}");
+    assert!(dir.join("manual-1").exists(), "manual backup survives");
+    assert!(dir.join("not-a-backup.txt").exists(), "stray file survives");
+
+    let _ = std::fs::remove_dir_all(dir);
+}

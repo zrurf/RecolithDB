@@ -124,12 +124,28 @@ pub struct CatalogSettings {
 }
 
 /// Online backup settings.
-#[derive(Clone, Debug, Default, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct BackupSettings {
     /// Directory that may receive online logical backups.
     #[serde(default)]
     pub directory: Option<PathBuf>,
+    /// Interval in seconds between automatic backups. Zero disables them.
+    #[serde(default)]
+    pub auto_interval_secs: u64,
+    /// Number of automatic backups retained; older `auto-` files are pruned.
+    #[serde(default = "default_backup_keep")]
+    pub auto_keep: usize,
+}
+
+impl Default for BackupSettings {
+    fn default() -> Self {
+        Self {
+            directory: None,
+            auto_interval_secs: 0,
+            auto_keep: default_backup_keep(),
+        }
+    }
 }
 
 /// Document expiry reaper settings.
@@ -451,4 +467,8 @@ const fn default_slow_query_threshold() -> u64 {
 
 fn default_workflow_step_timeout_ms() -> u64 {
     5_000
+}
+
+fn default_backup_keep() -> usize {
+    5
 }
