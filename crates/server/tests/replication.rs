@@ -1,0 +1,333 @@
+use std::sync::Arc;
+
+use recolith_backend_memory::MemoryBackend;
+use recolith_catalog::Catalog;
+use recolith_common::{
+    BucketId, CollectionId, FieldId, FragmentId, KeyspaceId, PartitionId, SchemaId, SchemaVersion,
+};
+use recolith_model::{
+    Bucket, BucketPolicy, Collection, DocumentKeySchema, Fragment, FragmentCardinality, KeyField,
+    KeyType, KeyValue, Keyspace,
+};
+use recolith_schema::{Field, RecordSchema, Type};
+use recolith_storage::{Value, encode_document_key};
+
+use recolith_server::{DocumentStore, DocumentWrite, FragmentWriteRequest};
+
+fn catalog() -> Catalog {
+    let catalog = Catalog::new();
+    catalog
+        .create_keyspace(Keyspace::new(KeyspaceId::new(1), "game"))
+        .expect("keyspace");
+    catalog
+        .register_schema(RecordSchema::new(
+            SchemaId::new(1),
+            SchemaVersion::new(1),
+            "profile",
+            vec![
+                Field::new(FieldId::new(1), "name", Type::String, false),
+                Field::new(FieldId::new(2), "level", Type::U32, false),
+            ],
+        ))
+        .expect("schema");
+    catalog
+        .create_bucket(
+            KeyspaceId::new(1),
+            Bucket::new(
+                BucketId::new(1),
+                "player_profile",
+                8,
+                BucketPolicy::Strict,
+                SchemaId::new(1),
+                SchemaVersion::new(1),
+            ),
+        )
+        .expect("bucket");
+    catalog
+        .create_bucket(
+            KeyspaceId::new(1),
+            Bucket::new(
+                BucketId::new(2),
+                "scratch",
+                8,
+                BucketPolicy::Raw,
+                SchemaId::new(1),
+                SchemaVersion::new(1),
+            ),
+        )
+        .expect("raw bucket");
+    catalog
+        .create_collection(Collection::new(
+            CollectionId::new(1),
+            KeyspaceId::new(1),
+            "player",
+            "player",
+            DocumentKeySchema::new(vec![KeyField::new("player_id", KeyType::U64)]),
+            vec![
+                Fragment::new(
+                    FragmentId::new(1),
+                    "profile",
+                    BucketId::new(1),
+                    FragmentCardinality::One,
+                ),
+                Fragment::new(
+                    FragmentId::new(2),
+                    "events",
+                    BucketId::new(2),
+                    FragmentCardinality::Many,
+                ),
+            ],
+        ))
+        .expect("collection");
+
+    catalog
+}
+
+fn document_key(player: u64) -> Vec<u8> {
+    encode_document_key(
+        &DocumentKeySchema::new(vec![KeyField::new("player_id", KeyType::U64)]),
+        &[KeyValue::U64(player)],
+    )
+    .expect("document key")
+}
+
+fn write_document(store: &DocumentStore<MemoryBackend>, player: u64, name: &str) {
+    let mut data = recolith_storage::RecordData::new();
+    data.insert(FieldId::new(1), Value::String(name.to_owned()));
+    data.insert(FieldId::new(2), Value::U32(10));
+    let write = DocumentWrite::new(
+        CollectionId::new(1),
+        document_key(player),
+        PartitionId::new(0),
+    )
+    .with_fragment(FragmentWriteRequest::new(
+        FragmentId::new(1),
+        Vec::new(),
+        data,
+    ));
+    store.write(&write).expect("document write");
+}
+
+#[test]
+fn captures_document_and_bucket_changes_in_order() {
+    let store = DocumentStore::new(Arc::new(catalog()), Arc::new(MemoryBackend::new()));
+
+    write_document(&store, 1, "alex");
+
+    let mut data = recolith_storage::RecordData::new();
+    data.insert(FieldId::new(1), Value::String("event".to_owned()));
+    data.insert(FieldId::new(2), Value::U32(1));
+    store
+        .bucket_put(
+            BucketId::new(2),
+            PartitionId::new(0),
+            FragmentId::new(2),
+            b"k1",
+            b"s1",
+            &data,
+            None,
+        )
+        .expect("bucket put");
+
+    let entries = store.replication_entries(0, 0, 100).expect("entries");
+    assert_eq!(entries.len(), 2);
+    let put = &entries[0];
+    assert!(!put.deleted);
+    assert_eq!(put.bucket_id, 1);
+    assert_eq!(put.fragment_id, 1);
+    assert_eq!(put.document_key, document_key(1));
+    assert_eq!(put.subkey, Vec::<u8>::new());
+    assert_eq!(put.schema_id, 1);
+    assert_eq!(put.schema_version, 1);
+    assert_eq!(put.collection_id, 1);
+    assert_eq!(put.ttl_seconds, 0);
+    let bucket_put = &entries[1];
+    assert!(!bucket_put.deleted);
+    assert_eq!(bucket_put.bucket_id, 2);
+    assert_eq!(bucket_put.fragment_id, 2);
+    assert_eq!(bucket_put.subkey, b"s1");
+    assert_eq!(bucket_put.collection_id, 0);
+    // Log order is commit order; separate commits get ascending timestamps.
+    assert!(bucket_put.commit_ts > put.commit_ts);
+}
+
+#[test]
+fn captures_deletes_and_ttl() {
+    let store = DocumentStore::new(Arc::new(catalog()), Arc::new(MemoryBackend::new()));
+
+    let mut data = recolith_storage::RecordData::new();
+    data.insert(FieldId::new(1), Value::String("temp".to_owned()));
+    data.insert(FieldId::new(2), Value::U32(1));
+    let write = DocumentWrite::new(CollectionId::new(1), document_key(2), PartitionId::new(0))
+        .with_fragment(FragmentWriteRequest::new(
+            FragmentId::new(1),
+            Vec::new(),
+            data,
+        ))
+        .with_ttl_seconds(Some(30));
+    store.write(&write).expect("ttl write");
+
+    let entries = store.replication_entries(0, 0, 100).expect("entries");
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].ttl_seconds, 30);
+
+    store
+        .delete_document(CollectionId::new(1), PartitionId::new(0), &document_key(2))
+        .expect("delete");
+    let entries = store.replication_entries(0, 0, 100).expect("entries");
+    assert_eq!(entries.len(), 2);
+    assert!(entries[1].deleted);
+    assert_eq!(entries[1].document_key, document_key(2));
+}
+
+#[test]
+fn cursor_reads_resume_from_the_last_entry() {
+    let store = DocumentStore::new(Arc::new(catalog()), Arc::new(MemoryBackend::new()));
+    write_document(&store, 1, "alex");
+    write_document(&store, 2, "bob");
+    write_document(&store, 3, "cara");
+
+    let first = store.replication_entries(0, 0, 2).expect("first page");
+    assert_eq!(first.len(), 2);
+
+    let rest = store
+        .replication_entries(first[1].commit_ts, first[1].sequence as u16, 100)
+        .expect("rest");
+    assert_eq!(rest.len(), 1);
+    assert_eq!(rest[0].document_key, document_key(3));
+}
+
+#[test]
+fn deleted_documents_capture_every_record() {
+    let store = DocumentStore::new(Arc::new(catalog()), Arc::new(MemoryBackend::new()));
+
+    // A many-fragment record on the raw bucket plus the profile fragment:
+    // deleting the document removes both records and captures both.
+    let mut profile = recolith_storage::RecordData::new();
+    profile.insert(FieldId::new(1), Value::String("alex".to_owned()));
+    profile.insert(FieldId::new(2), Value::U32(10));
+    let mut event = recolith_storage::RecordData::new();
+    event.insert(FieldId::new(1), Value::String("click".to_owned()));
+    event.insert(FieldId::new(2), Value::U32(1));
+    let write = DocumentWrite::new(CollectionId::new(1), document_key(4), PartitionId::new(0))
+        .with_fragment(FragmentWriteRequest::new(
+            FragmentId::new(1),
+            Vec::new(),
+            profile,
+        ))
+        .with_fragment(FragmentWriteRequest::new(
+            FragmentId::new(2),
+            b"e1".to_vec(),
+            event,
+        ));
+    store.write(&write).expect("multi write");
+
+    let entries = store.replication_entries(0, 0, 100).expect("entries");
+    assert_eq!(entries.len(), 2);
+    assert_eq!(entries[0].sequence, 0);
+    assert_eq!(entries[1].sequence, 1);
+    assert_eq!(entries[0].commit_ts, entries[1].commit_ts);
+
+    store
+        .delete_document(CollectionId::new(1), PartitionId::new(0), &document_key(4))
+        .expect("delete");
+    let entries = store.replication_entries(0, 0, 100).expect("entries");
+    assert_eq!(entries.len(), 4);
+    assert!(entries[2].deleted && entries[3].deleted);
+    assert_eq!(entries[2].commit_ts, entries[3].commit_ts);
+}
+
+#[test]
+fn limit_zero_returns_empty() {
+    let store = DocumentStore::new(Arc::new(catalog()), Arc::new(MemoryBackend::new()));
+    assert!(
+        store
+            .replication_entries(0, 0, 0)
+            .expect("entries")
+            .is_empty()
+    );
+}
+
+#[test]
+fn replicate_apply_populates_the_follower() {
+    let leader = DocumentStore::new(Arc::new(catalog()), Arc::new(MemoryBackend::new()));
+    write_document(&leader, 1, "alex");
+
+    let mut data = recolith_storage::RecordData::new();
+    data.insert(FieldId::new(1), Value::String("event".to_owned()));
+    data.insert(FieldId::new(2), Value::U32(1));
+    leader
+        .bucket_put(
+            BucketId::new(2),
+            PartitionId::new(0),
+            FragmentId::new(2),
+            b"k1",
+            b"s1",
+            &data,
+            None,
+        )
+        .expect("bucket put");
+
+    let entries = leader.replication_entries(0, 0, 100).expect("entries");
+    assert_eq!(entries.len(), 2);
+
+    let follower = DocumentStore::new(Arc::new(catalog()), Arc::new(MemoryBackend::new()));
+    let stats = follower.replicate_apply(&entries).expect("apply");
+    assert_eq!(stats.puts, 2);
+    assert_eq!(stats.deletes, 0);
+    assert_eq!(stats.skips, 0);
+    assert_eq!(stats.errors, 0);
+    assert_eq!(follower.replication_cursor().expect("cursor"), {
+        let last = entries.last().expect("last");
+        (last.commit_ts, last.sequence as u16)
+    });
+
+    let record = follower
+        .bucket_get(
+            BucketId::new(1),
+            PartitionId::new(0),
+            FragmentId::new(1),
+            &document_key(1),
+            b"",
+        )
+        .expect("follower read")
+        .expect("record");
+    assert_eq!(
+        record.data().get(FieldId::new(1)),
+        Some(&Value::String("alex".to_owned()))
+    );
+    let raw = follower
+        .bucket_get(
+            BucketId::new(2),
+            PartitionId::new(0),
+            FragmentId::new(2),
+            b"k1",
+            b"s1",
+        )
+        .expect("follower raw read")
+        .expect("raw record");
+    assert_eq!(
+        raw.data().get(FieldId::new(1)),
+        Some(&Value::String("event".to_owned()))
+    );
+
+    // Deletes propagate.
+    leader
+        .delete_document(CollectionId::new(1), PartitionId::new(0), &document_key(1))
+        .expect("leader delete");
+    let entries = leader.replication_entries(0, 0, 100).expect("entries");
+    let stats = follower.replicate_apply(&entries).expect("apply deletes");
+    assert_eq!(stats.deletes, 1);
+    assert!(
+        follower
+            .bucket_get(
+                BucketId::new(1),
+                PartitionId::new(0),
+                FragmentId::new(1),
+                &document_key(1),
+                b""
+            )
+            .expect("follower read after delete")
+            .is_none()
+    );
+}

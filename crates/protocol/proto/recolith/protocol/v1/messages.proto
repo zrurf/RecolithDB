@@ -507,8 +507,36 @@ message BucketScanResponse {
   repeated BucketRecord records = 1;
 }
 
+message ReplicationEntry {
+  uint64 commit_ts = 1;
+  uint32 sequence = 2;
+  uint64 bucket_id = 3;
+  uint32 partition = 4;
+  uint32 fragment_id = 5;
+  bytes document_key = 6;
+  bytes subkey = 7;
+  bool deleted = 8;
+  uint64 schema_id = 9;
+  uint32 schema_version = 10;
+  bytes payload = 11;
+  uint64 ttl_seconds = 12;
+  uint64 collection_id = 13;
+}
+
 message ClusterRequest {
   RequestMeta meta = 1;
+}
+
+message ReplicationFetchRequest {
+  RequestMeta meta = 1;
+  uint64 since_commit_ts = 2;
+  uint32 since_sequence = 3;
+  uint32 limit = 4;
+}
+
+message ReplicationFetchResponse {
+  uint64 leader_generation = 1;
+  repeated ReplicationEntry entries = 2;
 }
 
 message ClusterBackend {

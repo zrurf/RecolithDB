@@ -60,6 +60,8 @@ pub mod opcode {
     pub const BUCKET_SCAN: u16 = 0x0093;
     /// Cluster topology description.
     pub const DESCRIBE_CLUSTER: u16 = 0x0095;
+    /// Replication log fetch.
+    pub const REPLICATE_FETCH: u16 = 0x0096;
     /// Structured error response.
     pub const ERROR: u16 = 0x0040;
     /// Session shutdown notice.
@@ -146,6 +148,8 @@ pub mod feature {
     pub const BUCKET_OPS: u64 = 1 << 15;
     /// Cluster topology description is supported.
     pub const CLUSTER_TOPOLOGY: u64 = 1 << 16;
+    /// Replication log fetch is supported.
+    pub const REPLICATION: u64 = 1 << 17;
 }
 
 /// Compression algorithm bits used by the handshake.

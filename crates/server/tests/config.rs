@@ -453,3 +453,53 @@ auto_keep = 0
 
     let _ = fs::remove_dir_all(dir);
 }
+
+#[test]
+fn loads_replication_settings() {
+    let dir = temp_dir("replication");
+    let config_path = dir.join("recolith.toml");
+    fs::write(
+        &config_path,
+        r#"
+[server]
+listen = "127.0.0.1:7420"
+
+[storage]
+backend = "memory"
+
+[replication]
+leader = "127.0.0.1:7421"
+poll_interval_ms = 250
+"#,
+    )
+    .expect("write config");
+
+    let config = Config::load(&config_path).expect("load config");
+    assert_eq!(config.replication.leader.as_deref(), Some("127.0.0.1:7421"));
+    assert_eq!(config.replication.poll_interval_ms, 250);
+
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn replication_settings_default_to_disabled() {
+    let dir = temp_dir("replication-default");
+    let config_path = dir.join("recolith.toml");
+    fs::write(
+        &config_path,
+        r#"
+[server]
+listen = "127.0.0.1:7420"
+
+[storage]
+backend = "memory"
+"#,
+    )
+    .expect("write config");
+
+    let config = Config::load(&config_path).expect("load config");
+    assert!(config.replication.leader.is_none());
+    assert_eq!(config.replication.poll_interval_ms, 500);
+
+    let _ = fs::remove_dir_all(dir);
+}

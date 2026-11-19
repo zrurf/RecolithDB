@@ -41,6 +41,9 @@ pub struct Config {
     /// Placement settings.
     #[serde(default)]
     pub placement: PlacementSettings,
+    /// Replication settings.
+    #[serde(default)]
+    pub replication: ReplicationSettings,
 }
 
 /// Listener and protocol settings.
@@ -216,6 +219,32 @@ pub struct PlacementSettings {
     /// different backend reject local writes.
     #[serde(default)]
     pub local_backend_id: u64,
+}
+
+/// Replication follower settings.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReplicationSettings {
+    /// Leader endpoint this follower pulls data changes from. Absent means
+    /// the process is not a replication follower.
+    #[serde(default)]
+    pub leader: Option<String>,
+    /// Poll interval in milliseconds.
+    #[serde(default = "default_replication_poll_ms")]
+    pub poll_interval_ms: u64,
+}
+
+impl Default for ReplicationSettings {
+    fn default() -> Self {
+        Self {
+            leader: None,
+            poll_interval_ms: default_replication_poll_ms(),
+        }
+    }
+}
+
+fn default_replication_poll_ms() -> u64 {
+    500
 }
 
 /// Default `WF_START` execution mode.

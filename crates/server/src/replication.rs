@@ -1,0 +1,98 @@
+//! Follower-side replication worker.
+//!
+//! The worker polls a leader through the client protocol, applies fetched
+//! log entries into the local store, and persists the cursor so restarts
+//! resume from the applied position.
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use recolith_backend::StorageBackend;
+use recolith_protocol::messages::ReplicationFetchRequest;
+
+use crate::document::DocumentStore;
+use crate::metrics::ServerMetrics;
+
+/// Polls the leader for replication entries and applies them locally.
+///
+/// Connection failures and apply failures are logged and counted; the loop
+/// reconnects and retries on the next tick.
+pub async fn run_replication_follower<B: StorageBackend>(
+    store: Arc<DocumentStore<B>>,
+    leader: String,
+    auth_token: Option<Vec<u8>>,
+    poll_interval_ms: u64,
+    metrics: Arc<ServerMetrics>,
+) {
+    if poll_interval_ms == 0 {
+        return;
+    }
+    let mut connection = None;
+    let mut interval = tokio::time::interval(Duration::from_millis(poll_interval_ms));
+    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        interval.tick().await;
+        let client = match connection.as_mut() {
+            Some(client) => client,
+            None => {
+                let mut config = recolith_client::ClientConfig::new(leader.clone());
+                config.auth_token = auth_token.clone();
+                match recolith_client::Client::connect(config).await {
+                    Ok(client) => {
+                        tracing::info!(%leader, "replication follower connected");
+                        connection = Some(client);
+                        connection.as_mut().expect("just connected")
+                    }
+                    Err(error) => {
+                        metrics.replication_error();
+                        tracing::warn!(%leader, %error, "replication connect failed");
+                        continue;
+                    }
+                }
+            }
+        };
+        let (since_commit_ts, since_sequence_u16) = match store.replication_cursor() {
+            Ok(cursor) => cursor,
+            Err(error) => {
+                metrics.replication_error();
+                tracing::warn!(%error, "replication cursor read failed");
+                continue;
+            }
+        };
+        let request = ReplicationFetchRequest {
+            meta: None,
+            since_commit_ts,
+            since_sequence: u32::from(since_sequence_u16),
+            limit: 500,
+        };
+        match client.replication_fetch(&request).await {
+            Ok(response) => {
+                if response.entries.is_empty() {
+                    continue;
+                }
+                match store.replicate_apply(&response.entries) {
+                    Ok(stats) => {
+                        metrics.replication_applied(stats.puts + stats.deletes);
+                        tracing::debug!(
+                            puts = stats.puts,
+                            deletes = stats.deletes,
+                            skips = stats.skips,
+                            "replication batch applied"
+                        );
+                    }
+                    Err(error) => {
+                        metrics.replication_error();
+                        tracing::warn!(%error, "replication apply failed");
+                    }
+                }
+            }
+            Err(error) => {
+                metrics.replication_error();
+                tracing::warn!(%error, "replication fetch failed");
+                if let Some(mut closed) = connection.take() {
+                    let _ = closed.close().await;
+                }
+            }
+        }
+    }
+}

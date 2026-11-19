@@ -17,10 +17,10 @@ use recolith_protocol::messages::{
     DocumentDeleteResponse, DocumentGetRequest, DocumentGetResponse, DocumentPutRequest,
     DocumentPutResponse, ErrorResponse, ExplainRequest, ExplainResponse, GoAway, HelloRequest,
     PingRequest, PingResponse, QueryChunk, QueryRequest, QueryResponse, QueryStreamRequest,
-    SecurityMode, WelcomeResponse, WorkflowCancelRequest, WorkflowListRequest,
-    WorkflowListResponse, WorkflowResolveRequest, WorkflowResolveResponse, WorkflowStartRequest,
-    WorkflowStartResponse, WorkflowStatusRequest, WorkflowStatusResponse, compression_bit,
-    encoding_bit, feature, opcode, status,
+    ReplicationFetchRequest, ReplicationFetchResponse, SecurityMode, WelcomeResponse,
+    WorkflowCancelRequest, WorkflowListRequest, WorkflowListResponse, WorkflowResolveRequest,
+    WorkflowResolveResponse, WorkflowStartRequest, WorkflowStartResponse, WorkflowStatusRequest,
+    WorkflowStatusResponse, compression_bit, encoding_bit, feature, opcode, status,
 };
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
@@ -466,6 +466,28 @@ impl Client {
             .await?;
         ClusterResponse::decode(body.as_slice()).map_err(|_| {
             ClientError::UnexpectedResponse("malformed DESCRIBE_CLUSTER response".to_owned())
+        })
+    }
+
+    /// Fetches replication log entries from a leader backend.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ClientError`] when the exchange fails.
+    pub async fn replication_fetch(
+        &mut self,
+        request: &ReplicationFetchRequest,
+    ) -> Result<ReplicationFetchResponse, ClientError> {
+        self.require_feature(feature::REPLICATION, "replication")?;
+        let body = self
+            .request(
+                opcode::REPLICATE_FETCH,
+                opcode::REPLICATE_FETCH,
+                &request.encode_to_vec(),
+            )
+            .await?;
+        ReplicationFetchResponse::decode(body.as_slice()).map_err(|_| {
+            ClientError::UnexpectedResponse("malformed REPLICATE_FETCH response".to_owned())
         })
     }
 

@@ -7,6 +7,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use prost::Message as _;
 use recolith_backend::{
     BackendError, KeyRange, ScanOptions, Snapshot, StorageBackend, Transaction, TxnOptions,
 };
@@ -21,6 +22,7 @@ use recolith_common::{
 use recolith_model::{
     Bucket, BucketPolicy, Fragment, FragmentCardinality, IndexDefinition, IndexKind,
 };
+use recolith_protocol::messages::ReplicationEntry;
 use recolith_query::{DocumentReadRequest, QueryEngine, QueryError};
 use recolith_schema::{Compatibility, Field, RecordSchema, check_compatibility};
 use recolith_storage::{
@@ -37,6 +39,38 @@ use recolith_transaction::{
 
 use crate::backup::{self, BackupError, BackupStats};
 use crate::migration::{MigrationError, SchemaMigration, migrate_record};
+
+const REPLICATION_LOG_PREFIX: &[u8] = b"\0recolith/repllog/";
+const REPLICATION_CURSOR_KEY: &[u8] = b"\0recolith/replcursor";
+
+/// Why one replication entry could not be applied.
+enum ApplySkip {
+    /// A backend or transaction failure; the batch retries later.
+    Transient(DocumentError),
+    /// A permanent local mismatch; the entry is skipped for good.
+    Skip(String),
+}
+
+/// Outcome of one [`DocumentStore::replicate_apply`] batch.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct ReplicationApplyStats {
+    /// Entries applied as puts.
+    pub puts: u64,
+    /// Entries applied as deletes.
+    pub deletes: u64,
+    /// Entries skipped permanently (unknown bucket or schema locally).
+    pub skips: u64,
+    /// Backend failures encountered before the batch aborted.
+    pub errors: u64,
+}
+
+fn replication_log_key(commit_ts: u64, sequence: u16) -> Vec<u8> {
+    let mut key = Vec::with_capacity(REPLICATION_LOG_PREFIX.len() + 10);
+    key.extend_from_slice(REPLICATION_LOG_PREFIX);
+    key.extend_from_slice(&commit_ts.to_be_bytes());
+    key.extend_from_slice(&sequence.to_be_bytes());
+    key
+}
 
 /// One fragment record to write as part of a document.
 #[derive(Clone, Debug)]
@@ -828,6 +862,9 @@ impl<B: StorageBackend> DocumentStore<B> {
                 data: fragment_request.data.clone(),
                 if_match: fragment_request.if_match,
                 indexes,
+                bucket_id: bucket.id(),
+                fragment_id: fragment.id(),
+                subkey: fragment_request.subkey.clone(),
             });
         }
 
@@ -845,7 +882,7 @@ impl<B: StorageBackend> DocumentStore<B> {
         }
 
         let mut writes = Vec::with_capacity(targets.len());
-        for target in targets {
+        for target in &targets {
             let old = match path.get_raw(&target.key)? {
                 Some(frame) => {
                     let decoded = decode_record(&frame)?;
@@ -892,6 +929,22 @@ impl<B: StorageBackend> DocumentStore<B> {
         }
         let commit_ts = self.clock.reserve(self.backend.as_ref())?;
         path.write_fragments_at(&writes, commit_ts)?;
+        for (index, target) in targets.iter().enumerate() {
+            capture_replication_put(
+                &mut path,
+                commit_ts,
+                index as u16,
+                target.bucket_id,
+                request.partition,
+                target.fragment_id,
+                &request.document_key,
+                &target.subkey,
+                &target.schema,
+                &target.data,
+                request.ttl_seconds(),
+                request.collection.get(),
+            )?;
+        }
         if request.ttl_seconds().is_some() {
             apply_ttl(
                 &mut path,
@@ -1028,7 +1081,12 @@ impl<B: StorageBackend> DocumentStore<B> {
             }
         }
 
+        // The replication log keys deletions by commit timestamp, so the
+        // clock reserves one range even though deletions themselves are
+        // unversioned in the transaction layer.
+        let commit_ts = self.clock.reserve(self.backend.as_ref())?;
         let mut deleted = false;
+        let mut replication_sequence: u16 = 0;
         for fragment in collection.fragments() {
             let bucket = snapshot
                 .buckets
@@ -1074,6 +1132,18 @@ impl<B: StorageBackend> DocumentStore<B> {
                         ));
                     }
                 }
+                capture_replication_delete(
+                    &mut path,
+                    commit_ts,
+                    replication_sequence,
+                    bucket.id(),
+                    partition,
+                    fragment.id(),
+                    document_key,
+                    decoded.subkey(),
+                    collection_id.get(),
+                );
+                replication_sequence = replication_sequence.saturating_add(1);
                 path.delete_fragment(&key, &updates)?;
                 for field in record_schema.fields() {
                     if !field.unique() {
@@ -1865,6 +1935,20 @@ impl<B: StorageBackend> DocumentStore<B> {
         }
         let commit_ts = self.clock.reserve(self.backend.as_ref())?;
         path.write_fragments_at(&[write], commit_ts)?;
+        capture_replication_put(
+            &mut path,
+            commit_ts,
+            0,
+            bucket.id(),
+            partition,
+            fragment_id,
+            document_key,
+            subkey,
+            &encode_schema,
+            data,
+            None,
+            0,
+        )?;
         path.commit()?;
 
         Ok(commit_ts)
@@ -1927,6 +2011,18 @@ impl<B: StorageBackend> DocumentStore<B> {
                 }
             }
         }
+        let commit_ts = self.clock.reserve(self.backend.as_ref())?;
+        capture_replication_delete(
+            &mut path,
+            commit_ts,
+            0,
+            bucket.id(),
+            partition,
+            fragment_id,
+            document_key,
+            subkey,
+            0,
+        );
         path.delete_fragment(&key, &updates)?;
         path.commit()?;
 
@@ -2017,6 +2113,290 @@ impl<B: StorageBackend> DocumentStore<B> {
         }
 
         Ok(results)
+    }
+
+    /// Reads replication log entries strictly after the given cursor.
+    ///
+    /// The cursor is the `(commit timestamp, sequence)` pair of the last
+    /// applied entry; entries are returned in log order.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DocumentError`] for backend failures.
+    pub fn replication_entries(
+        &self,
+        after_commit_ts: u64,
+        after_sequence: u16,
+        limit: usize,
+    ) -> Result<Vec<ReplicationEntry>, DocumentError> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let _gate = self.read_guard()?;
+        let storage = self.backend.snapshot()?;
+        let start = replication_log_key(after_commit_ts, after_sequence);
+        let end = KeyRange::prefix(REPLICATION_LOG_PREFIX).end_bound().clone();
+        let entries = storage.scan(
+            &KeyRange::new(Bound::Excluded(start), end),
+            ScanOptions {
+                limit: Some(limit),
+                reverse: false,
+            },
+        )?;
+
+        Ok(entries
+            .into_iter()
+            .filter_map(|(_, value)| ReplicationEntry::decode(value.as_slice()).ok())
+            .collect())
+    }
+
+    /// Returns the persisted replication cursor of this follower.
+    ///
+    /// The cursor is the `(commit timestamp, sequence)` pair of the last
+    /// applied leader entry; `(0, 0)` means nothing has been applied.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DocumentError`] for backend failures.
+    pub fn replication_cursor(&self) -> Result<(u64, u16), DocumentError> {
+        let storage = self.backend.snapshot()?;
+        let Some(value) = storage.get(REPLICATION_CURSOR_KEY)? else {
+            return Ok((0, 0));
+        };
+        if value.len() != 10 {
+            return Err(DocumentError::InvalidRequest(
+                "stored replication cursor is malformed".to_owned(),
+            ));
+        }
+
+        Ok((
+            u64::from_be_bytes(value[..8].try_into().expect("eight bytes")),
+            u16::from_be_bytes(value[8..].try_into().expect("two bytes")),
+        ))
+    }
+
+    /// Applies replication log entries from a leader and advances the cursor.
+    ///
+    /// The apply path bypasses placement and policy gates (followers serve
+    /// data for buckets they do not lead) and skips entries whose bucket,
+    /// schema, or payload cannot be resolved locally. Backend failures abort
+    /// the batch without advancing the cursor so the next poll retries.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DocumentError`] for backend failures.
+    pub fn replicate_apply(
+        &self,
+        entries: &[ReplicationEntry],
+    ) -> Result<ReplicationApplyStats, DocumentError> {
+        let _gate = self.data_gate.read().map_err(|_| lock_error())?;
+        let mut stats = ReplicationApplyStats::default();
+        let mut last: Option<(u64, u16)> = None;
+
+        for entry in entries {
+            let outcome = self.apply_replication_entry(entry);
+            match outcome {
+                Ok(()) => {
+                    if entry.deleted {
+                        stats.deletes += 1;
+                    } else {
+                        stats.puts += 1;
+                    }
+                    last = Some((entry.commit_ts, entry.sequence as u16));
+                }
+                Err(ApplySkip::Transient(error)) => {
+                    // The cursor must not advance past an entry that may
+                    // still succeed: the batch aborts and the caller retries.
+                    return Err(error);
+                }
+                Err(ApplySkip::Skip(reason)) => {
+                    stats.skips += 1;
+                    last = Some((entry.commit_ts, entry.sequence as u16));
+                    tracing::debug!(bucket = entry.bucket_id, %reason, "replication entry skipped");
+                }
+            }
+        }
+
+        if let Some((commit_ts, sequence)) = last {
+            self.store_replication_cursor(commit_ts, sequence)?;
+        }
+
+        Ok(stats)
+    }
+
+    fn apply_replication_entry(&self, entry: &ReplicationEntry) -> Result<(), ApplySkip> {
+        let snapshot = self
+            .catalog()
+            .snapshot()
+            .map_err(|error| ApplySkip::Transient(error.into()))?;
+        let bucket_id = BucketId::new(entry.bucket_id);
+        let Some(bucket) = snapshot.buckets.get(&bucket_id) else {
+            return Err(ApplySkip::Skip("unknown bucket".to_owned()));
+        };
+        if entry.partition >= bucket.partition_count() {
+            return Err(ApplySkip::Skip("partition out of range".to_owned()));
+        }
+        let schema = snapshot
+            .schemas
+            .schemas
+            .get(&(bucket.schema_id(), bucket.schema_version()))
+            .ok_or_else(|| ApplySkip::Skip("unknown bucket schema".to_owned()))?;
+        let indexes: Vec<&IndexDefinition> = snapshot
+            .indexes
+            .get(&bucket.id())
+            .map(|indexes| indexes.values().collect())
+            .unwrap_or_default();
+        let managed = bucket.policy() == BucketPolicy::Managed;
+        let key = encode_record_key(
+            bucket.id(),
+            PartitionId::new(entry.partition),
+            &entry.document_key,
+            FragmentId::new(entry.fragment_id),
+            &entry.subkey,
+        );
+
+        if entry.deleted {
+            let mut path =
+                LocalWritePath::begin_unclocked(self.backend.as_ref(), TxnOptions::default())
+                    .map_err(|error| ApplySkip::Transient(error.into()))?;
+            let existed = path
+                .get_raw(&key)
+                .map_err(|error| ApplySkip::Transient(error.into()))?
+                .is_some();
+            if !existed {
+                path.rollback();
+                return Ok(());
+            }
+            let mut updates = Vec::new();
+            if managed {
+                let frame = path
+                    .get_raw(&key)
+                    .map_err(|error| ApplySkip::Transient(error.into()))?
+                    .expect("checked above");
+                let decoded =
+                    decode_record(&frame).map_err(|error| ApplySkip::Transient(error.into()))?;
+                let decode_schema = record_schema(&snapshot, schema, decoded.header())
+                    .map_err(|error| ApplySkip::Skip(error.to_string()))?;
+                let old_data = decode_fields(&decode_schema, decoded.payload())
+                    .map_err(|error| ApplySkip::Skip(error.to_string()))?;
+                for index in &indexes {
+                    if let Some(old_values) =
+                        encoded_index_values(index, &old_data).map_err(ApplySkip::Transient)?
+                    {
+                        updates.push(IndexUpdate::new(
+                            index.id(),
+                            Some(old_values),
+                            None,
+                            index.kind() == IndexKind::Unique,
+                        ));
+                    }
+                }
+            }
+            path.delete_fragment(&key, &updates)
+                .map_err(|error| ApplySkip::Transient(error.into()))?;
+            path.commit()
+                .map_err(|error| ApplySkip::Transient(error.into()))?;
+
+            return Ok(());
+        }
+
+        if entry.schema_id != schema.id().get() {
+            return Err(ApplySkip::Skip(
+                "entry schema does not match bucket".to_owned(),
+            ));
+        }
+        let decode_schema = if entry.schema_version == schema.version().get() {
+            schema.clone()
+        } else {
+            snapshot
+                .schemas
+                .schemas
+                .get(&(schema.id(), SchemaVersion::new(entry.schema_version)))
+                .cloned()
+                .ok_or_else(|| ApplySkip::Skip("unknown entry schema version".to_owned()))?
+        };
+        let data = decode_fields(&decode_schema, &entry.payload)
+            .map_err(|error| ApplySkip::Skip(error.to_string()))?;
+        let mut path =
+            LocalWritePath::begin_unclocked(self.backend.as_ref(), TxnOptions::default())
+                .map_err(|error| ApplySkip::Transient(error.into()))?;
+        let old = if managed {
+            match path
+                .get_raw(&key)
+                .map_err(|error| ApplySkip::Transient(error.into()))?
+            {
+                Some(frame) => {
+                    let decoded = decode_record(&frame)
+                        .map_err(|error| ApplySkip::Transient(error.into()))?;
+                    let old_schema = record_schema(&snapshot, schema, decoded.header())
+                        .map_err(|error| ApplySkip::Skip(error.to_string()))?;
+                    Some(
+                        decode_fields(&old_schema, decoded.payload())
+                            .map_err(|error| ApplySkip::Skip(error.to_string()))?,
+                    )
+                }
+                None => None,
+            }
+        } else {
+            None
+        };
+        let mut write = FragmentWrite::new(key.clone(), schema.clone(), data.clone());
+        if managed {
+            for index in &indexes {
+                let old_values = match &old {
+                    Some(old) => encoded_index_values(index, old).map_err(ApplySkip::Transient)?,
+                    None => None,
+                };
+                let new_values =
+                    encoded_index_values(index, &data).map_err(ApplySkip::Transient)?;
+                if old_values == new_values {
+                    continue;
+                }
+                write = write.with_index(IndexUpdate::new(
+                    index.id(),
+                    old_values,
+                    new_values,
+                    index.kind() == IndexKind::Unique,
+                ));
+            }
+        }
+        let commit_ts = self
+            .clock
+            .reserve(self.backend.as_ref())
+            .map_err(|error| ApplySkip::Transient(error.into()))?;
+        if entry.ttl_seconds > 0 && entry.collection_id != 0 {
+            apply_ttl(
+                &mut path,
+                CollectionId::new(entry.collection_id),
+                PartitionId::new(entry.partition),
+                &entry.document_key,
+                Some(entry.ttl_seconds),
+                current_micros(),
+            )
+            .map_err(ApplySkip::Transient)?;
+        }
+        path.write_fragments_at(&[write], commit_ts)
+            .map_err(|error| ApplySkip::Transient(error.into()))?;
+        path.commit()
+            .map_err(|error| ApplySkip::Transient(error.into()))?;
+
+        Ok(())
+    }
+
+    fn store_replication_cursor(&self, commit_ts: u64, sequence: u16) -> Result<(), DocumentError> {
+        let mut transaction = self.backend.begin(TxnOptions::default())?;
+        transaction.put(
+            REPLICATION_CURSOR_KEY,
+            commit_ts
+                .to_be_bytes()
+                .iter()
+                .chain(sequence.to_be_bytes().iter())
+                .copied()
+                .collect(),
+        );
+        transaction.commit()?;
+
+        Ok(())
     }
 
     /// Reads selected fragments of one document.
@@ -2501,6 +2881,84 @@ struct Target {
     data: RecordData,
     if_match: Option<CommitTs>,
     indexes: Vec<IndexDefinition>,
+    bucket_id: BucketId,
+    fragment_id: FragmentId,
+    subkey: Vec<u8>,
+}
+
+/// Appends one replication log entry for a put into the same transaction as
+/// the data write.
+#[allow(clippy::too_many_arguments)]
+fn capture_replication_put(
+    path: &mut LocalWritePath<impl StorageBackend>,
+    commit_ts: CommitTs,
+    sequence: u16,
+    bucket_id: BucketId,
+    partition: PartitionId,
+    fragment_id: FragmentId,
+    document_key: &[u8],
+    subkey: &[u8],
+    schema: &RecordSchema,
+    data: &RecordData,
+    ttl_seconds: Option<u64>,
+    collection_id: u64,
+) -> Result<(), DocumentError> {
+    let entry = ReplicationEntry {
+        commit_ts: commit_ts.get(),
+        sequence: u32::from(sequence),
+        bucket_id: bucket_id.get(),
+        partition: partition.get(),
+        fragment_id: fragment_id.get(),
+        document_key: document_key.to_vec(),
+        subkey: subkey.to_vec(),
+        deleted: false,
+        schema_id: schema.id().get(),
+        schema_version: schema.version().get(),
+        payload: encode_fields(schema, data)?,
+        ttl_seconds: ttl_seconds.unwrap_or(0),
+        collection_id,
+    };
+    path.put_raw(
+        &replication_log_key(commit_ts.get(), sequence),
+        entry.encode_to_vec(),
+    );
+
+    Ok(())
+}
+
+/// Appends one replication log entry for a delete into the same transaction
+/// as the data removal.
+#[allow(clippy::too_many_arguments)]
+fn capture_replication_delete(
+    path: &mut LocalWritePath<impl StorageBackend>,
+    commit_ts: CommitTs,
+    sequence: u16,
+    bucket_id: BucketId,
+    partition: PartitionId,
+    fragment_id: FragmentId,
+    document_key: &[u8],
+    subkey: &[u8],
+    collection_id: u64,
+) {
+    let entry = ReplicationEntry {
+        commit_ts: commit_ts.get(),
+        sequence: u32::from(sequence),
+        bucket_id: bucket_id.get(),
+        partition: partition.get(),
+        fragment_id: fragment_id.get(),
+        document_key: document_key.to_vec(),
+        subkey: subkey.to_vec(),
+        deleted: true,
+        schema_id: 0,
+        schema_version: 0,
+        payload: Vec::new(),
+        ttl_seconds: 0,
+        collection_id,
+    };
+    path.put_raw(
+        &replication_log_key(commit_ts.get(), sequence),
+        entry.encode_to_vec(),
+    );
 }
 
 fn current_micros() -> u64 {

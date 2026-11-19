@@ -17,9 +17,10 @@ use recolith_protocol::messages::{
     BucketPutRequest, BucketScanRequest, CatalogAlterRequest, CatalogApplyRequest,
     CatalogDropRequest, ClusterRequest, DescribeCollectionRequest, DocumentDeleteRequest,
     DocumentGetRequest, DocumentPutRequest, ErrorResponse, ExplainRequest, GoAway, HelloRequest,
-    PingRequest, PingResponse, QueryChunk, QueryRequest, QueryStreamRequest, SecurityMode,
-    WelcomeResponse, WorkflowCancelRequest, WorkflowListRequest, WorkflowResolveRequest,
-    WorkflowStartRequest, WorkflowStatusRequest, compression_bit, feature, opcode, status,
+    PingRequest, PingResponse, QueryChunk, QueryRequest, QueryStreamRequest,
+    ReplicationFetchRequest, SecurityMode, WelcomeResponse, WorkflowCancelRequest,
+    WorkflowListRequest, WorkflowResolveRequest, WorkflowStartRequest, WorkflowStatusRequest,
+    compression_bit, feature, opcode, status,
 };
 use recolith_security::{Principal, unix_seconds};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -167,7 +168,8 @@ pub(crate) async fn run<B: StorageBackend, S: AsyncRead + AsyncWrite + Unpin + S
             | feature::TTL
             | feature::WORKFLOW
             | feature::BUCKET_OPS
-            | feature::CLUSTER_TOPOLOGY,
+            | feature::CLUSTER_TOPOLOGY
+            | feature::REPLICATION,
         max_frame_size: u32::try_from(max_frame_size).unwrap_or(u32::MAX),
         max_batch_subframes: u32::try_from(max_batch_subframes).unwrap_or(u32::MAX),
         max_batch_bytes: u32::try_from(max_batch_bytes).unwrap_or(u32::MAX),
@@ -272,6 +274,7 @@ pub(crate) async fn run<B: StorageBackend, S: AsyncRead + AsyncWrite + Unpin + S
             | opcode::BUCKET_DELETE
             | opcode::BUCKET_SCAN
             | opcode::DESCRIBE_CLUSTER
+            | opcode::REPLICATE_FETCH
             | opcode::CATALOG_APPLY
             | opcode::CATALOG_DROP
             | opcode::CATALOG_ALTER => {
@@ -494,6 +497,11 @@ async fn execute<B: StorageBackend>(
             let request = ClusterRequest::decode(body.as_slice())
                 .map_err(|_| OperationError::invalid("malformed DESCRIBE_CLUSTER payload"))?;
             operations::describe_cluster(&store, &principal, request)
+        }
+        opcode::REPLICATE_FETCH => {
+            let request = ReplicationFetchRequest::decode(body.as_slice())
+                .map_err(|_| OperationError::invalid("malformed REPLICATE_FETCH payload"))?;
+            operations::replication_fetch(&store, &principal, request)
         }
         opcode::DESCRIBE_COLLECTION => {
             let request = DescribeCollectionRequest::decode(body.as_slice())

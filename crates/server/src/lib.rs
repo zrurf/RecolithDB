@@ -12,6 +12,7 @@ pub mod observability;
 pub mod offline_migration;
 mod query_cursor;
 pub mod reaper;
+pub mod replication;
 pub mod workflow;
 
 pub use backup::{BackupError, BackupStats, backup, backup_snapshot, restore, verify};
@@ -23,7 +24,7 @@ pub use config::{
 };
 pub use document::{
     BucketRecordData, CounterChange, DocumentError, DocumentStore, DocumentWrite,
-    FragmentWriteRequest, Idempotency, ReconcileStats, TtlSweep,
+    FragmentWriteRequest, Idempotency, ReconcileStats, ReplicationApplyStats, TtlSweep,
 };
 pub use metrics::{MetricsSnapshot, ServerMetrics};
 pub use migration::{
@@ -36,4 +37,5 @@ pub use offline_migration::{
     OfflineMigrationError, migration_in_progress,
 };
 pub use reaper::{run_auto_backups, run_ttl_reaper};
+pub use replication::run_replication_follower;
 pub use workflow::{MAX_WORKFLOW_ID_LEN, MAX_WORKFLOW_STEPS, WorkflowError};

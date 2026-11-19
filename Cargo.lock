@@ -997,6 +997,7 @@ dependencies = [
  "recolith-backend-redb",
  "recolith-backend-rocksdb",
  "recolith-catalog",
+ "recolith-client",
  "recolith-common",
  "recolith-distributed",
  "recolith-model",

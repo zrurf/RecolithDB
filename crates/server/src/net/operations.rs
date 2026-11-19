@@ -28,11 +28,12 @@ use recolith_protocol::messages::{
     DocumentGetResponse, DocumentPutRequest, DocumentPutResponse, DocumentResult,
     ExplainDocumentPlan, ExplainDrive, ExplainFieldSelection, ExplainFilter, ExplainFilterOp,
     ExplainIndex, ExplainKeyFilter, ExplainOrder, ExplainRequest, ExplainResponse, ExplainScanPlan,
-    FragmentVersion, QueryRequest, QueryResponse, RequestMeta, WorkflowCancelRequest,
-    WorkflowDefinition, WorkflowExecutionMode, WorkflowListRequest, WorkflowListResponse,
-    WorkflowRecord, WorkflowResolveRequest, WorkflowResolveResponse, WorkflowStartRequest,
-    WorkflowStartResponse, WorkflowStatusRequest, WorkflowStatusResponse, WorkflowSummary,
-    describe_collection_request, explain_response, opcode, status, value,
+    FragmentVersion, QueryRequest, QueryResponse, ReplicationFetchRequest,
+    ReplicationFetchResponse, RequestMeta, WorkflowCancelRequest, WorkflowDefinition,
+    WorkflowExecutionMode, WorkflowListRequest, WorkflowListResponse, WorkflowRecord,
+    WorkflowResolveRequest, WorkflowResolveResponse, WorkflowStartRequest, WorkflowStartResponse,
+    WorkflowStatusRequest, WorkflowStatusResponse, WorkflowSummary, describe_collection_request,
+    explain_response, opcode, status, value,
 };
 use recolith_query::error::QueryError;
 use recolith_query::{
@@ -473,6 +474,32 @@ pub(crate) fn describe_cluster<B: StorageBackend>(
 
     Ok(OperationResponse {
         opcode: opcode::DESCRIBE_CLUSTER,
+        payload: response.encode_to_vec(),
+        diagnostics: diagnostics(request.meta.as_ref()),
+    })
+}
+
+pub(crate) fn replication_fetch<B: StorageBackend>(
+    store: &DocumentStore<B>,
+    principal: &Principal,
+    request: ReplicationFetchRequest,
+) -> Result<OperationResponse, OperationError> {
+    check_meta(store, request.meta.as_ref())?;
+    require_admin(principal, "*", "*")?;
+    let entries = store
+        .replication_entries(
+            request.since_commit_ts,
+            request.since_sequence as u16,
+            request.limit as usize,
+        )
+        .map_err(map_document)?;
+    let response = ReplicationFetchResponse {
+        leader_generation: store.catalog_generation().get(),
+        entries,
+    };
+
+    Ok(OperationResponse {
+        opcode: opcode::REPLICATE_FETCH,
         payload: response.encode_to_vec(),
         diagnostics: diagnostics(request.meta.as_ref()),
     })

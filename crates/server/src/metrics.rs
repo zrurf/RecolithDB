@@ -82,6 +82,10 @@ pub struct MetricsSnapshot {
     pub auto_backups: u64,
     /// Automatic backup failures.
     pub auto_backup_errors: u64,
+    /// Replication entries applied by this follower.
+    pub replication_applied: u64,
+    /// Replication poll or apply failures.
+    pub replication_errors: u64,
     /// PING latency.
     pub ping_latency: LatencySnapshot,
     /// DOC_GET latency.
@@ -218,6 +222,8 @@ pub struct ServerMetrics {
     cluster_describes: AtomicU64,
     auto_backups: AtomicU64,
     auto_backup_errors: AtomicU64,
+    replication_applied: AtomicU64,
+    replication_errors: AtomicU64,
     latency: OperationLatency,
 }
 
@@ -313,6 +319,16 @@ impl ServerMetrics {
         self.auto_backup_errors.fetch_add(1, Ordering::Relaxed);
     }
 
+    /// Records replication entries applied by the follower.
+    pub fn replication_applied(&self, count: u64) {
+        self.replication_applied.fetch_add(count, Ordering::Relaxed);
+    }
+
+    /// Records one replication failure.
+    pub fn replication_error(&self) {
+        self.replication_errors.fetch_add(1, Ordering::Relaxed);
+    }
+
     /// Records an error response.
     pub fn error(&self) {
         self.errors.fetch_add(1, Ordering::Relaxed);
@@ -380,6 +396,8 @@ impl ServerMetrics {
             cluster_describes: self.cluster_describes.load(Ordering::Relaxed),
             auto_backups: self.auto_backups.load(Ordering::Relaxed),
             auto_backup_errors: self.auto_backup_errors.load(Ordering::Relaxed),
+            replication_applied: self.replication_applied.load(Ordering::Relaxed),
+            replication_errors: self.replication_errors.load(Ordering::Relaxed),
             ping_latency: self.latency.ping.snapshot(),
             document_read_latency: self.latency.document_read.snapshot(),
             document_write_latency: self.latency.document_write.snapshot(),
