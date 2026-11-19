@@ -37,5 +37,5 @@ pub use offline_migration::{
     OfflineMigrationError, migration_in_progress,
 };
 pub use reaper::{run_auto_backups, run_ttl_reaper};
-pub use replication::run_replication_follower;
+pub use replication::{replication_backoff_ms, run_replication_follower};
 pub use workflow::{MAX_WORKFLOW_ID_LEN, MAX_WORKFLOW_STEPS, WorkflowError};

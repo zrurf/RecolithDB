@@ -17,6 +17,22 @@ use crate::metrics::ServerMetrics;
 ///
 /// Connection failures and apply failures are logged and counted; the loop
 /// reconnects and retries on the next tick.
+/// Computes the poll delay after consecutive failures.
+///
+/// The delay doubles per failure from the base interval up to a 60 second
+/// cap.
+#[must_use]
+pub fn replication_backoff_ms(base_ms: u64, failures: u32) -> u64 {
+    if failures == 0 {
+        return base_ms;
+    }
+    let shift = failures.min(10);
+    base_ms
+        .saturating_mul(1_u64 << shift)
+        .min(60_000)
+        .max(base_ms)
+}
+
 pub async fn run_replication_follower<B: StorageBackend>(
     store: Arc<DocumentStore<B>>,
     leader: String,
@@ -28,10 +44,13 @@ pub async fn run_replication_follower<B: StorageBackend>(
         return;
     }
     let mut connection = None;
-    let mut interval = tokio::time::interval(Duration::from_millis(poll_interval_ms));
-    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut failures = 0_u32;
     loop {
-        interval.tick().await;
+        tokio::time::sleep(Duration::from_millis(replication_backoff_ms(
+            poll_interval_ms,
+            failures,
+        )))
+        .await;
         let client = match connection.as_mut() {
             Some(client) => client,
             None => {
@@ -45,6 +64,7 @@ pub async fn run_replication_follower<B: StorageBackend>(
                     }
                     Err(error) => {
                         metrics.replication_error();
+                        failures = failures.saturating_add(1);
                         tracing::warn!(%leader, %error, "replication connect failed");
                         continue;
                     }
@@ -84,6 +104,7 @@ pub async fn run_replication_follower<B: StorageBackend>(
                         }
                         Err(error) => {
                             metrics.replication_error();
+                            failures = failures.saturating_add(1);
                             tracing::warn!(%error, "replication apply failed");
                             continue;
                         }
@@ -108,9 +129,11 @@ pub async fn run_replication_follower<B: StorageBackend>(
                 if let Err(error) = client.replication_report(&report).await {
                     tracing::warn!(%error, "replication cursor report failed");
                 }
+                failures = 0;
             }
             Err(error) => {
                 metrics.replication_error();
+                failures = failures.saturating_add(1);
                 tracing::warn!(%error, "replication fetch failed");
                 if let Some(mut closed) = connection.take() {
                     let _ = closed.close().await;

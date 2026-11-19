@@ -23,17 +23,18 @@ use recolith_protocol::messages::{
     BucketGetResponse, BucketPutRequest, BucketPutResponse, BucketRecord, BucketRecordId,
     BucketScanRequest, BucketScanResponse, CatalogAlterRequest, CatalogAlterResponse,
     CatalogApplyRequest, CatalogApplyResponse, CatalogDropRequest, CatalogDropResponse,
-    ClusterBackend, ClusterBucket, ClusterRequest, ClusterResponse, DescribeCollectionRequest,
-    DescribeCollectionResponse, DocumentDeleteRequest, DocumentDeleteResponse, DocumentGetRequest,
-    DocumentGetResponse, DocumentPutRequest, DocumentPutResponse, DocumentResult,
-    ExplainDocumentPlan, ExplainDrive, ExplainFieldSelection, ExplainFilter, ExplainFilterOp,
-    ExplainIndex, ExplainKeyFilter, ExplainOrder, ExplainRequest, ExplainResponse, ExplainScanPlan,
-    FragmentVersion, QueryRequest, QueryResponse, ReplicationFetchRequest,
-    ReplicationFetchResponse, ReplicationReportRequest, ReplicationReportResponse, RequestMeta,
-    WorkflowCancelRequest, WorkflowDefinition, WorkflowExecutionMode, WorkflowListRequest,
-    WorkflowListResponse, WorkflowRecord, WorkflowResolveRequest, WorkflowResolveResponse,
-    WorkflowStartRequest, WorkflowStartResponse, WorkflowStatusRequest, WorkflowStatusResponse,
-    WorkflowSummary, describe_collection_request, explain_response, opcode, status, value,
+    ClusterBackend, ClusterBucket, ClusterFollower, ClusterRequest, ClusterResponse,
+    DescribeCollectionRequest, DescribeCollectionResponse, DocumentDeleteRequest,
+    DocumentDeleteResponse, DocumentGetRequest, DocumentGetResponse, DocumentPutRequest,
+    DocumentPutResponse, DocumentResult, ExplainDocumentPlan, ExplainDrive, ExplainFieldSelection,
+    ExplainFilter, ExplainFilterOp, ExplainIndex, ExplainKeyFilter, ExplainOrder, ExplainRequest,
+    ExplainResponse, ExplainScanPlan, FragmentVersion, QueryRequest, QueryResponse,
+    ReplicationFetchRequest, ReplicationFetchResponse, ReplicationReportRequest,
+    ReplicationReportResponse, RequestMeta, WorkflowCancelRequest, WorkflowDefinition,
+    WorkflowExecutionMode, WorkflowListRequest, WorkflowListResponse, WorkflowRecord,
+    WorkflowResolveRequest, WorkflowResolveResponse, WorkflowStartRequest, WorkflowStartResponse,
+    WorkflowStatusRequest, WorkflowStatusResponse, WorkflowSummary, describe_collection_request,
+    explain_response, opcode, status, value,
 };
 use recolith_query::error::QueryError;
 use recolith_query::{
@@ -470,6 +471,15 @@ pub(crate) fn describe_cluster<B: StorageBackend>(
             })
             .collect(),
         buckets,
+        followers: store
+            .replication_follower_cursors()
+            .into_iter()
+            .map(|(backend_id, commit_ts, sequence)| ClusterFollower {
+                backend_id,
+                commit_ts,
+                sequence: u32::from(sequence),
+            })
+            .collect(),
     };
 
     Ok(OperationResponse {

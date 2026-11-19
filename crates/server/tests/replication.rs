@@ -555,3 +555,18 @@ fn promoted_follower_serves_replicated_data() {
             .any(|entry| entry.document_key == document_key(5))
     );
 }
+
+#[test]
+fn replication_backoff_doubles_and_caps() {
+    use recolith_server::replication_backoff_ms;
+
+    assert_eq!(replication_backoff_ms(500, 0), 500);
+    assert_eq!(replication_backoff_ms(500, 1), 1_000);
+    assert_eq!(replication_backoff_ms(500, 2), 2_000);
+    assert_eq!(replication_backoff_ms(500, 5), 16_000);
+    // Ten doublings saturate at the cap.
+    assert_eq!(replication_backoff_ms(500, 12), 60_000);
+    assert_eq!(replication_backoff_ms(500, 100), 60_000);
+    // The delay never drops below the configured base.
+    assert_eq!(replication_backoff_ms(500, 0), 500);
+}

@@ -2247,6 +2247,23 @@ impl<B: StorageBackend> DocumentStore<B> {
         self.compact_replication_log()
     }
 
+    /// Returns the reported follower cursors as
+    /// `(backend identifier, commit timestamp, sequence)` triples.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DocumentError`] when the cursor lock is poisoned.
+    pub fn replication_follower_cursors(&self) -> Vec<(u64, u64, u16)> {
+        let cursors = self
+            .replication_cursors
+            .lock()
+            .expect("replication cursor lock");
+        cursors
+            .iter()
+            .map(|(backend, (commit_ts, sequence))| (*backend, *commit_ts, *sequence))
+            .collect()
+    }
+
     /// Returns the minimum reported follower cursor.
     ///
     /// # Errors

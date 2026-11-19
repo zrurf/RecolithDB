@@ -137,10 +137,13 @@ async fn follower_replicates_leader_data() {
         )
         .with_local_backend_id(BackendId::new(1)),
     );
-    let follower = Arc::new(DocumentStore::new(
-        Arc::new(catalog(&address_a)),
-        Arc::new(MemoryBackend::new()),
-    ));
+    let follower = Arc::new(
+        DocumentStore::new(
+            Arc::new(catalog(&address_a)),
+            Arc::new(MemoryBackend::new()),
+        )
+        .with_local_backend_id(BackendId::new(2)),
+    );
     tokio::spawn(serve(
         listener_a,
         ServerConfig::new(address_a.parse().expect("addr a")),
@@ -211,6 +214,27 @@ async fn follower_replicates_leader_data() {
         replicated,
         "follower never received the replicated document"
     );
+
+    // The cluster view reports the follower's applied cursor once the
+    // worker's report lands.
+    let mut reported = false;
+    for _ in 0..40 {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let response = leader_client
+            .describe_cluster(&ClusterRequest { meta: None })
+            .await
+            .expect("describe cluster");
+        if let Some(cursor) = response
+            .followers
+            .iter()
+            .find(|cursor| cursor.backend_id == 2)
+        {
+            assert!(cursor.commit_ts > 0);
+            reported = true;
+            break;
+        }
+    }
+    assert!(reported, "follower cursor never reported");
 
     leader_client.close().await.expect("close");
 }

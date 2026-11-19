@@ -603,6 +603,17 @@ pub fn format_cluster(response: &ClusterResponse) -> String {
         ));
     }
     output.push_str(
+        "followers:
+",
+    );
+    for follower in &response.followers {
+        output.push_str(&format!(
+            "  {} applied {}:{}
+",
+            follower.backend_id, follower.commit_ts, follower.sequence
+        ));
+    }
+    output.push_str(
         "buckets:
 ",
     );
