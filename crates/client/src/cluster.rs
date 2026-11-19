@@ -292,7 +292,13 @@ impl ClusterClient {
                         .is_none_or(|keyspace| keyspace.is_empty() || bucket.keyspace == keyspace)
                 })
                 .collect();
-            matches.first().copied()
+            if matches.len() == 1 {
+                Some(matches[0])
+            } else {
+                // Unknown and ambiguous names route to the local backend so
+                // the server owns the not-found error.
+                None
+            }
         } else {
             None
         };

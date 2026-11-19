@@ -427,3 +427,29 @@ backend = "memory"
 
     let _ = fs::remove_dir_all(dir);
 }
+
+#[test]
+fn rejects_zero_auto_keep() {
+    let dir = temp_dir("backup-zero-keep");
+    let config_path = dir.join("recolith.toml");
+    fs::write(
+        &config_path,
+        r#"
+[server]
+listen = "127.0.0.1:7420"
+
+[storage]
+backend = "memory"
+
+[backup]
+directory = "backups"
+auto_keep = 0
+"#,
+    )
+    .expect("write config");
+
+    let error = Config::load(&config_path).expect_err("reject zero keep");
+    assert!(error.to_string().contains("auto_keep"));
+
+    let _ = fs::remove_dir_all(dir);
+}

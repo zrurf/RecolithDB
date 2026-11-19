@@ -356,6 +356,11 @@ impl Config {
 
     fn validate(&self) -> Result<(), ConfigError> {
         self.listen_addr()?;
+        if self.backup.auto_keep == 0 {
+            return Err(ConfigError::Invalid(
+                "backup.auto_keep must be at least 1".to_owned(),
+            ));
+        }
         if self
             .server
             .auth_token
