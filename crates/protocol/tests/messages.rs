@@ -563,6 +563,8 @@ fn roundtrips_cluster_messages() {
             followers: vec![2],
             unplaced: false,
             local_write: true,
+            keyspace: "game".to_owned(),
+            name: "replicated".to_owned(),
         }],
     };
     let encoded = response.encode_to_vec();

@@ -437,12 +437,23 @@ pub(crate) fn describe_cluster<B: StorageBackend>(
             }
             recolith_distributed::BucketServing::Unplaced => (0, Vec::new(), true),
         };
+        let keyspace_name = snapshot
+            .bucket_keyspaces
+            .get(bucket_id)
+            .and_then(|keyspace_id| snapshot.keyspaces.get(keyspace_id))
+            .map_or_else(String::new, |keyspace| keyspace.name().to_owned());
+        let bucket_name = snapshot
+            .buckets
+            .get(bucket_id)
+            .map_or_else(String::new, |bucket| bucket.name().to_owned());
         buckets.push(ClusterBucket {
             bucket_id: bucket_id.get(),
             leader,
             followers,
             unplaced,
             local_write: serving.accepts_writes(local),
+            keyspace: keyspace_name,
+            name: bucket_name,
         });
     }
     let response = ClusterResponse {
