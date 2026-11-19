@@ -17,10 +17,11 @@ use recolith_protocol::messages::{
     DocumentDeleteResponse, DocumentGetRequest, DocumentGetResponse, DocumentPutRequest,
     DocumentPutResponse, ErrorResponse, ExplainRequest, ExplainResponse, GoAway, HelloRequest,
     PingRequest, PingResponse, QueryChunk, QueryRequest, QueryResponse, QueryStreamRequest,
-    ReplicationFetchRequest, ReplicationFetchResponse, SecurityMode, WelcomeResponse,
-    WorkflowCancelRequest, WorkflowListRequest, WorkflowListResponse, WorkflowResolveRequest,
-    WorkflowResolveResponse, WorkflowStartRequest, WorkflowStartResponse, WorkflowStatusRequest,
-    WorkflowStatusResponse, compression_bit, encoding_bit, feature, opcode, status,
+    ReplicationFetchRequest, ReplicationFetchResponse, ReplicationReportRequest,
+    ReplicationReportResponse, SecurityMode, WelcomeResponse, WorkflowCancelRequest,
+    WorkflowListRequest, WorkflowListResponse, WorkflowResolveRequest, WorkflowResolveResponse,
+    WorkflowStartRequest, WorkflowStartResponse, WorkflowStatusRequest, WorkflowStatusResponse,
+    compression_bit, encoding_bit, feature, opcode, status,
 };
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
@@ -488,6 +489,28 @@ impl Client {
             .await?;
         ReplicationFetchResponse::decode(body.as_slice()).map_err(|_| {
             ClientError::UnexpectedResponse("malformed REPLICATE_FETCH response".to_owned())
+        })
+    }
+
+    /// Reports a follower's applied replication cursor to the leader.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ClientError`] when the exchange fails.
+    pub async fn replication_report(
+        &mut self,
+        request: &ReplicationReportRequest,
+    ) -> Result<ReplicationReportResponse, ClientError> {
+        self.require_feature(feature::REPLICATION, "replication")?;
+        let body = self
+            .request(
+                opcode::REPLICATE_REPORT,
+                opcode::REPLICATE_REPORT,
+                &request.encode_to_vec(),
+            )
+            .await?;
+        ReplicationReportResponse::decode(body.as_slice()).map_err(|_| {
+            ClientError::UnexpectedResponse("malformed REPLICATE_REPORT response".to_owned())
         })
     }
 

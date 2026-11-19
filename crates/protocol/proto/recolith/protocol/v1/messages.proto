@@ -521,6 +521,13 @@ message ReplicationEntry {
   bytes payload = 11;
   uint64 ttl_seconds = 12;
   uint64 collection_id = 13;
+  bool catalog = 14;
+}
+
+message CatalogSnapshotData {
+  uint64 generation = 1;
+  repeated bytes keys = 2;
+  repeated bytes values = 3;
 }
 
 message ClusterRequest {
@@ -537,6 +544,19 @@ message ReplicationFetchRequest {
 message ReplicationFetchResponse {
   uint64 leader_generation = 1;
   repeated ReplicationEntry entries = 2;
+}
+
+message ReplicationReportRequest {
+  RequestMeta meta = 1;
+  uint64 follower_backend_id = 2;
+  uint64 commit_ts = 3;
+  uint32 sequence = 4;
+}
+
+message ReplicationReportResponse {
+  uint64 pruned = 1;
+  uint64 min_commit_ts = 2;
+  uint32 min_sequence = 3;
 }
 
 message ClusterBackend {

@@ -22,3 +22,4 @@ pub use error::{CatalogError, Result};
 pub use placement::{BucketPlacement, ReplicaMember, ReplicaRole, ReplicaSet};
 pub use schema_registry::{SchemaRegistry, SchemaSnapshot};
 pub use store::{CatalogWrite, load_catalog, save_catalog};
+pub use store::{decode_catalog_entries, encode_catalog_entries};

@@ -29,11 +29,11 @@ use recolith_protocol::messages::{
     ExplainDocumentPlan, ExplainDrive, ExplainFieldSelection, ExplainFilter, ExplainFilterOp,
     ExplainIndex, ExplainKeyFilter, ExplainOrder, ExplainRequest, ExplainResponse, ExplainScanPlan,
     FragmentVersion, QueryRequest, QueryResponse, ReplicationFetchRequest,
-    ReplicationFetchResponse, RequestMeta, WorkflowCancelRequest, WorkflowDefinition,
-    WorkflowExecutionMode, WorkflowListRequest, WorkflowListResponse, WorkflowRecord,
-    WorkflowResolveRequest, WorkflowResolveResponse, WorkflowStartRequest, WorkflowStartResponse,
-    WorkflowStatusRequest, WorkflowStatusResponse, WorkflowSummary, describe_collection_request,
-    explain_response, opcode, status, value,
+    ReplicationFetchResponse, ReplicationReportRequest, ReplicationReportResponse, RequestMeta,
+    WorkflowCancelRequest, WorkflowDefinition, WorkflowExecutionMode, WorkflowListRequest,
+    WorkflowListResponse, WorkflowRecord, WorkflowResolveRequest, WorkflowResolveResponse,
+    WorkflowStartRequest, WorkflowStartResponse, WorkflowStatusRequest, WorkflowStatusResponse,
+    WorkflowSummary, describe_collection_request, explain_response, opcode, status, value,
 };
 use recolith_query::error::QueryError;
 use recolith_query::{
@@ -500,6 +500,34 @@ pub(crate) fn replication_fetch<B: StorageBackend>(
 
     Ok(OperationResponse {
         opcode: opcode::REPLICATE_FETCH,
+        payload: response.encode_to_vec(),
+        diagnostics: diagnostics(request.meta.as_ref()),
+    })
+}
+
+pub(crate) fn replication_report<B: StorageBackend>(
+    store: &DocumentStore<B>,
+    principal: &Principal,
+    request: ReplicationReportRequest,
+) -> Result<OperationResponse, OperationError> {
+    check_meta(store, request.meta.as_ref())?;
+    require_admin(principal, "*", "*")?;
+    let pruned = store
+        .replication_report(
+            request.follower_backend_id,
+            request.commit_ts,
+            u16::try_from(request.sequence).unwrap_or(u16::MAX),
+        )
+        .map_err(map_document)?;
+    let (min_commit_ts, min_sequence) = store.minimum_replication_cursor();
+    let response = ReplicationReportResponse {
+        pruned,
+        min_commit_ts,
+        min_sequence: u32::from(min_sequence),
+    };
+
+    Ok(OperationResponse {
+        opcode: opcode::REPLICATE_REPORT,
         payload: response.encode_to_vec(),
         diagnostics: diagnostics(request.meta.as_ref()),
     })

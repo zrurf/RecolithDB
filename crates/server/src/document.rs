@@ -22,7 +22,7 @@ use recolith_common::{
 use recolith_model::{
     Bucket, BucketPolicy, Fragment, FragmentCardinality, IndexDefinition, IndexKind,
 };
-use recolith_protocol::messages::ReplicationEntry;
+use recolith_protocol::messages::{CatalogSnapshotData, ReplicationEntry};
 use recolith_query::{DocumentReadRequest, QueryEngine, QueryError};
 use recolith_schema::{Compatibility, Field, RecordSchema, check_compatibility};
 use recolith_storage::{
@@ -62,6 +62,8 @@ pub struct ReplicationApplyStats {
     pub skips: u64,
     /// Backend failures encountered before the batch aborted.
     pub errors: u64,
+    /// Catalog snapshots installed.
+    pub catalogs: u64,
 }
 
 fn replication_log_key(commit_ts: u64, sequence: u16) -> Vec<u8> {
@@ -417,6 +419,8 @@ pub struct DocumentStore<B: StorageBackend> {
     workflow_step_timeout: Option<Duration>,
     workflow_default_async: bool,
     local_backend_id: BackendId,
+    replication_cursors: Mutex<BTreeMap<u64, (u64, u16)>>,
+    compacted_through: Mutex<Option<(u64, u16)>>,
 }
 
 impl<B: StorageBackend> DocumentStore<B> {
@@ -434,6 +438,8 @@ impl<B: StorageBackend> DocumentStore<B> {
             workflow_step_timeout: None,
             workflow_default_async: false,
             local_backend_id: BackendId::new(0),
+            replication_cursors: Mutex::new(BTreeMap::new()),
+            compacted_through: Mutex::new(None),
         }
     }
 
@@ -590,6 +596,7 @@ impl<B: StorageBackend> DocumentStore<B> {
 
         let generation = candidate.generation();
         *self.catalog.write().map_err(|_| lock_error())? = Arc::new(candidate);
+        capture_replication_catalog(self)?;
 
         Ok(generation)
     }
@@ -629,6 +636,7 @@ impl<B: StorageBackend> DocumentStore<B> {
 
         let generation = candidate.generation();
         *self.catalog.write().map_err(|_| lock_error())? = Arc::new(candidate);
+        capture_replication_catalog(self)?;
 
         Ok(generation)
     }
@@ -759,6 +767,7 @@ impl<B: StorageBackend> DocumentStore<B> {
 
         let generation = candidate.generation();
         *self.catalog.write().map_err(|_| lock_error())? = Arc::new(candidate);
+        capture_replication_catalog(self)?;
 
         Ok(generation)
     }
@@ -2140,6 +2149,17 @@ impl<B: StorageBackend> DocumentStore<B> {
         let storage = self.backend.snapshot()?;
         let start = replication_log_key(after_commit_ts, after_sequence);
         let end = KeyRange::prefix(REPLICATION_LOG_PREFIX).end_bound().clone();
+        {
+            let compacted = self.compacted_through.lock().map_err(|_| lock_error())?;
+            if let Some((compacted_ts, compacted_seq)) = *compacted
+                && (after_commit_ts, after_sequence) < (compacted_ts, compacted_seq)
+            {
+                return Err(DocumentError::InvalidRequest(
+                    "replication log was compacted before the requested cursor;                      re-seed this follower from a backup"
+                        .to_owned(),
+                ));
+            }
+        }
         let entries = storage.scan(
             &KeyRange::new(Bound::Excluded(start), end),
             ScanOptions {
@@ -2179,6 +2199,77 @@ impl<B: StorageBackend> DocumentStore<B> {
         ))
     }
 
+    /// Records a follower's applied cursor and prunes log entries that every
+    /// reporting follower has consumed.
+    ///
+    /// Cursors are in-memory: a leader restart pauses compaction until the
+    /// followers report again, and the log simply grows in the meantime.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DocumentError`] for backend failures.
+    pub fn replication_report(
+        &self,
+        follower_backend_id: u64,
+        commit_ts: u64,
+        sequence: u16,
+    ) -> Result<u64, DocumentError> {
+        {
+            let mut cursors = self.replication_cursors.lock().map_err(|_| lock_error())?;
+            cursors.insert(follower_backend_id, (commit_ts, sequence));
+        }
+        self.compact_replication_log()
+    }
+
+    /// Returns the minimum reported follower cursor.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DocumentError`] when the cursor lock is poisoned.
+    pub fn minimum_replication_cursor(&self) -> (u64, u16) {
+        let cursors = self
+            .replication_cursors
+            .lock()
+            .expect("replication cursor lock");
+        cursors.values().copied().min().unwrap_or((0, 0))
+    }
+
+    /// Removes replication log entries below the minimum reported follower
+    /// cursor and records the compaction point.
+    fn compact_replication_log(&self) -> Result<u64, DocumentError> {
+        let cursors = self.replication_cursors.lock().map_err(|_| lock_error())?;
+        let Some(min) = cursors.values().copied().min() else {
+            return Ok(0);
+        };
+        drop(cursors);
+
+        let mut pruned = 0_u64;
+        let mut transaction = self.backend.begin(TxnOptions::default())?;
+        let storage = self.backend.snapshot()?;
+        let start = Bound::Included(REPLICATION_LOG_PREFIX.to_vec());
+        let end = Bound::Excluded(replication_log_key(min.0, min.1));
+        let entries = storage.scan(
+            &KeyRange::new(start, end),
+            ScanOptions {
+                limit: None,
+                reverse: false,
+            },
+        )?;
+        for (key, _) in entries {
+            transaction.delete(&key);
+            pruned += 1;
+        }
+        transaction.commit()?;
+        {
+            let mut compacted = self.compacted_through.lock().map_err(|_| lock_error())?;
+            if compacted.is_none_or(|current| (current.0, current.1) < min) {
+                *compacted = Some(min);
+            }
+        }
+
+        Ok(pruned)
+    }
+
     /// Applies replication log entries from a leader and advances the cursor.
     ///
     /// The apply path bypasses placement and policy gates (followers serve
@@ -2198,6 +2289,23 @@ impl<B: StorageBackend> DocumentStore<B> {
         let mut last: Option<(u64, u16)> = None;
 
         for entry in entries {
+            if entry.catalog {
+                match self.apply_replication_catalog(entry) {
+                    Ok(()) => {
+                        stats.catalogs += 1;
+                        last = Some((entry.commit_ts, entry.sequence as u16));
+                    }
+                    Err(ApplySkip::Transient(error)) => {
+                        return Err(error);
+                    }
+                    Err(ApplySkip::Skip(reason)) => {
+                        stats.skips += 1;
+                        last = Some((entry.commit_ts, entry.sequence as u16));
+                        tracing::debug!(%reason, "catalog entry skipped");
+                    }
+                }
+                continue;
+            }
             let outcome = self.apply_replication_entry(entry);
             match outcome {
                 Ok(()) => {
@@ -2383,6 +2491,51 @@ impl<B: StorageBackend> DocumentStore<B> {
             .map_err(|error| ApplySkip::Transient(error.into()))?;
         path.commit()
             .map_err(|error| ApplySkip::Transient(error.into()))?;
+
+        Ok(())
+    }
+
+    /// Installs a leader catalog snapshot carried by a replication entry.
+    fn apply_replication_catalog(&self, entry: &ReplicationEntry) -> Result<(), ApplySkip> {
+        let data = CatalogSnapshotData::decode(entry.payload.as_slice())
+            .map_err(|error| ApplySkip::Skip(error.to_string()))?;
+        if data.keys.len() != data.values.len() {
+            return Err(ApplySkip::Skip(
+                "catalog snapshot keys and values disagree".to_owned(),
+            ));
+        }
+        let catalog = recolith_catalog::decode_catalog_entries(
+            data.keys.clone().into_iter().zip(data.values),
+        )
+        .map_err(|error| ApplySkip::Skip(error.to_string()))?;
+        if data.generation <= self.catalog().generation().get() {
+            return Err(ApplySkip::Skip("catalog snapshot is not newer".to_owned()));
+        }
+
+        let _ddl = self
+            .ddl_lock
+            .lock()
+            .map_err(|_| ApplySkip::Transient(lock_error()))?;
+        let old_entries = recolith_catalog::encode_catalog_entries(&self.catalog())
+            .map_err(|error| ApplySkip::Transient(error.into()))?;
+        let catalog_write =
+            recolith_catalog::CatalogWrite::prepare(self.backend.as_ref(), &catalog)
+                .map_err(|error| ApplySkip::Transient(error.into()))?;
+        let mut transaction = self
+            .backend
+            .begin(TxnOptions::default())
+            .map_err(|error| ApplySkip::Transient(error.into()))?;
+        for key in old_entries.keys() {
+            transaction.delete(key);
+        }
+        catalog_write.stage(&mut transaction);
+        transaction
+            .commit()
+            .map_err(|error| ApplySkip::Transient(error.into()))?;
+        *self
+            .catalog
+            .write()
+            .map_err(|_| ApplySkip::Transient(lock_error()))? = Arc::new(catalog);
 
         Ok(())
     }
@@ -2921,6 +3074,7 @@ fn capture_replication_put(
         payload: encode_fields(schema, data)?,
         ttl_seconds: ttl_seconds.unwrap_or(0),
         collection_id,
+        catalog: false,
     };
     path.put_raw(
         &replication_log_key(commit_ts.get(), sequence),
@@ -2958,11 +3112,54 @@ fn capture_replication_delete(
         payload: Vec::new(),
         ttl_seconds: 0,
         collection_id,
+        catalog: false,
     };
     path.put_raw(
         &replication_log_key(commit_ts.get(), sequence),
         entry.encode_to_vec(),
     );
+}
+
+/// Appends a catalog snapshot replication entry in its own transaction.
+///
+/// Called after a catalog change commits while the DDL and write gates are
+/// still held, so the log entry orders correctly against data entries.
+fn capture_replication_catalog(
+    store: &DocumentStore<impl StorageBackend>,
+) -> Result<(), DocumentError> {
+    let entries = recolith_catalog::encode_catalog_entries(&store.catalog())?;
+    let (keys, values): (Vec<Vec<u8>>, Vec<Vec<u8>>) = entries.into_iter().unzip();
+    let generation = store.catalog().generation();
+    let data = recolith_protocol::messages::CatalogSnapshotData {
+        generation: generation.get(),
+        keys,
+        values,
+    };
+    let commit_ts = store.clock.reserve(store.backend.as_ref())?;
+    let entry = ReplicationEntry {
+        commit_ts: commit_ts.get(),
+        sequence: 0,
+        bucket_id: 0,
+        partition: 0,
+        fragment_id: 0,
+        document_key: Vec::new(),
+        subkey: Vec::new(),
+        deleted: false,
+        schema_id: 0,
+        schema_version: 0,
+        payload: data.encode_to_vec(),
+        ttl_seconds: 0,
+        collection_id: 0,
+        catalog: true,
+    };
+    let mut transaction = store.backend.begin(TxnOptions::default())?;
+    transaction.put(
+        &replication_log_key(commit_ts.get(), 0),
+        entry.encode_to_vec(),
+    );
+    transaction.commit()?;
+
+    Ok(())
 }
 
 fn current_micros() -> u64 {

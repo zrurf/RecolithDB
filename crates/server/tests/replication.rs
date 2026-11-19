@@ -12,7 +12,7 @@ use recolith_model::{
 use recolith_schema::{Field, RecordSchema, Type};
 use recolith_storage::{Value, encode_document_key};
 
-use recolith_server::{DocumentStore, DocumentWrite, FragmentWriteRequest};
+use recolith_server::{DocumentError, DocumentStore, DocumentWrite, FragmentWriteRequest};
 
 fn catalog() -> Catalog {
     let catalog = Catalog::new();
@@ -330,4 +330,104 @@ fn replicate_apply_populates_the_follower() {
             .expect("follower read after delete")
             .is_none()
     );
+}
+
+#[test]
+fn cursor_reports_prune_consumed_entries() {
+    let leader = DocumentStore::new(Arc::new(catalog()), Arc::new(MemoryBackend::new()));
+    write_document(&leader, 1, "alex");
+    write_document(&leader, 2, "bob");
+    write_document(&leader, 3, "cara");
+
+    let entries = leader.replication_entries(0, 0, 100).expect("entries");
+    assert_eq!(entries.len(), 3);
+    let follower_cursor = (entries[1].commit_ts, entries[1].sequence as u16);
+
+    // Follower A reports after applying the first two entries; the entries it
+    // consumed are compacted away.
+    let pruned = leader
+        .replication_report(1, follower_cursor.0, follower_cursor.1)
+        .expect("report");
+    // Compaction removes entries strictly below the cursor; the cursor
+    // entry itself is retained.
+    assert_eq!(pruned, 1);
+    let remaining = leader
+        .replication_entries(follower_cursor.0, follower_cursor.1, 100)
+        .expect("remaining from the compaction point");
+    assert_eq!(remaining.len(), 1);
+    assert_eq!(remaining[0].document_key, document_key(3));
+    let below = leader.replication_entries(0, 0, 100);
+    assert!(matches!(
+        below,
+        Err(DocumentError::InvalidRequest(message)) if message.contains("compacted")
+    ));
+
+    // A second follower reporting a younger cursor cannot prune more.
+    let pruned = leader
+        .replication_report(2, entries[0].commit_ts, entries[0].sequence as u16)
+        .expect("report");
+    assert_eq!(pruned, 0);
+
+    // A fresh follower seeded with the earlier entries continues from its
+    // own cursor, which equals the compaction point.
+    let follower = DocumentStore::new(Arc::new(catalog()), Arc::new(MemoryBackend::new()));
+    let stats = follower
+        .replicate_apply(
+            &leader
+                .replication_entries(follower_cursor.0, follower_cursor.1, 100)
+                .expect("entries"),
+        )
+        .expect("apply");
+    assert_eq!(stats.puts, 1);
+    assert_eq!(stats.puts + stats.deletes, stats.puts);
+}
+
+#[test]
+fn catalog_changes_replicate_to_the_follower() {
+    let leader = DocumentStore::new(Arc::new(catalog()), Arc::new(MemoryBackend::new()));
+    let follower = DocumentStore::new(Arc::new(catalog()), Arc::new(MemoryBackend::new()));
+
+    let changes = recolith_catalog::CatalogChanges {
+        collections: vec![Collection::new(
+            CollectionId::new(2),
+            KeyspaceId::new(1),
+            "orders",
+            "orders",
+            DocumentKeySchema::new(vec![KeyField::new("order_id", KeyType::U64)]),
+            vec![Fragment::new(
+                FragmentId::new(1),
+                "details",
+                BucketId::new(2),
+                FragmentCardinality::Many,
+            )],
+        )],
+        ..Default::default()
+    };
+    let generation = leader.apply_catalog(&changes, None).expect("apply");
+    assert!(generation.get() > 1);
+
+    let entries = leader.replication_entries(0, 0, 100).expect("entries");
+    let catalog_entry = entries
+        .iter()
+        .find(|entry| entry.catalog)
+        .expect("catalog entry");
+    let stats = follower
+        .replicate_apply(std::slice::from_ref(catalog_entry))
+        .expect("apply");
+    assert_eq!(stats.catalogs, 1);
+
+    let snapshot = follower.catalog_snapshot().expect("follower snapshot");
+    assert!(snapshot.collections.contains_key(&CollectionId::new(2)));
+    assert_eq!(snapshot.collections[&CollectionId::new(2)].name(), "orders");
+    assert_eq!(follower.catalog_generation(), generation);
+    assert_eq!(
+        follower.replication_cursor().expect("cursor"),
+        (catalog_entry.commit_ts, catalog_entry.sequence as u16)
+    );
+
+    // Re-applying the same snapshot skips as not newer.
+    let stats = follower
+        .replicate_apply(std::slice::from_ref(catalog_entry))
+        .expect("re-apply");
+    assert_eq!(stats.skips, 1);
 }

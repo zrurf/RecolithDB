@@ -62,6 +62,8 @@ pub mod opcode {
     pub const DESCRIBE_CLUSTER: u16 = 0x0095;
     /// Replication log fetch.
     pub const REPLICATE_FETCH: u16 = 0x0096;
+    /// Replication cursor report.
+    pub const REPLICATE_REPORT: u16 = 0x0097;
     /// Structured error response.
     pub const ERROR: u16 = 0x0040;
     /// Session shutdown notice.

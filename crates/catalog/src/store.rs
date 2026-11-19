@@ -38,6 +38,17 @@ pub fn load_catalog<B: StorageBackend>(backend: &B) -> Result<Catalog> {
         return Ok(Catalog::new());
     }
 
+    decode_catalog_entries(entries)
+}
+
+/// Rebuilds a catalog from encoded metadata entries.
+///
+/// # Errors
+///
+/// Returns [`CatalogError`] for malformed or inconsistent metadata.
+pub fn decode_catalog_entries(
+    entries: impl IntoIterator<Item = (Vec<u8>, Vec<u8>)>,
+) -> Result<Catalog> {
     let mut catalog = CatalogSnapshot {
         generation: CatalogGeneration::new(0),
         keyspaces: BTreeMap::new(),
@@ -190,6 +201,15 @@ impl CatalogWrite {
 /// # Errors
 ///
 /// Returns [`CatalogError`] if the snapshot is inconsistent or backend access fails.
+/// Encodes a catalog snapshot into metadata entries.
+///
+/// # Errors
+///
+/// Returns [`CatalogError`] when encoding fails.
+pub fn encode_catalog_entries(catalog: &Catalog) -> Result<BTreeMap<Vec<u8>, Vec<u8>>> {
+    encode_snapshot(&catalog.snapshot()?)
+}
+
 pub fn save_catalog<B: StorageBackend>(backend: &B, catalog: &Catalog) -> Result<()> {
     let write = CatalogWrite::prepare(backend, catalog)?;
     let mut transaction = backend.begin(TxnOptions::default())?;

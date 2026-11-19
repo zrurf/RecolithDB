@@ -18,9 +18,9 @@ use recolith_protocol::messages::{
     CatalogDropRequest, ClusterRequest, DescribeCollectionRequest, DocumentDeleteRequest,
     DocumentGetRequest, DocumentPutRequest, ErrorResponse, ExplainRequest, GoAway, HelloRequest,
     PingRequest, PingResponse, QueryChunk, QueryRequest, QueryStreamRequest,
-    ReplicationFetchRequest, SecurityMode, WelcomeResponse, WorkflowCancelRequest,
-    WorkflowListRequest, WorkflowResolveRequest, WorkflowStartRequest, WorkflowStatusRequest,
-    compression_bit, feature, opcode, status,
+    ReplicationFetchRequest, ReplicationReportRequest, SecurityMode, WelcomeResponse,
+    WorkflowCancelRequest, WorkflowListRequest, WorkflowResolveRequest, WorkflowStartRequest,
+    WorkflowStatusRequest, compression_bit, feature, opcode, status,
 };
 use recolith_security::{Principal, unix_seconds};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -275,6 +275,7 @@ pub(crate) async fn run<B: StorageBackend, S: AsyncRead + AsyncWrite + Unpin + S
             | opcode::BUCKET_SCAN
             | opcode::DESCRIBE_CLUSTER
             | opcode::REPLICATE_FETCH
+            | opcode::REPLICATE_REPORT
             | opcode::CATALOG_APPLY
             | opcode::CATALOG_DROP
             | opcode::CATALOG_ALTER => {
@@ -502,6 +503,11 @@ async fn execute<B: StorageBackend>(
             let request = ReplicationFetchRequest::decode(body.as_slice())
                 .map_err(|_| OperationError::invalid("malformed REPLICATE_FETCH payload"))?;
             operations::replication_fetch(&store, &principal, request)
+        }
+        opcode::REPLICATE_REPORT => {
+            let request = ReplicationReportRequest::decode(body.as_slice())
+                .map_err(|_| OperationError::invalid("malformed REPLICATE_REPORT payload"))?;
+            operations::replication_report(&store, &principal, request)
         }
         opcode::DESCRIBE_COLLECTION => {
             let request = DescribeCollectionRequest::decode(body.as_slice())

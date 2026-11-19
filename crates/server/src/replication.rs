@@ -67,23 +67,42 @@ pub async fn run_replication_follower<B: StorageBackend>(
         };
         match client.replication_fetch(&request).await {
             Ok(response) => {
-                if response.entries.is_empty() {
-                    continue;
-                }
-                match store.replicate_apply(&response.entries) {
-                    Ok(stats) => {
-                        metrics.replication_applied(stats.puts + stats.deletes);
-                        tracing::debug!(
-                            puts = stats.puts,
-                            deletes = stats.deletes,
-                            skips = stats.skips,
-                            "replication batch applied"
-                        );
+                if !response.entries.is_empty() {
+                    match store.replicate_apply(&response.entries) {
+                        Ok(stats) => {
+                            metrics.replication_applied(stats.puts + stats.deletes);
+                            tracing::debug!(
+                                puts = stats.puts,
+                                deletes = stats.deletes,
+                                skips = stats.skips,
+                                "replication batch applied"
+                            );
+                        }
+                        Err(error) => {
+                            metrics.replication_error();
+                            tracing::warn!(%error, "replication apply failed");
+                            continue;
+                        }
                     }
+                }
+                // Report the applied cursor so the leader can compact its
+                // log; the follower identifies itself by its local backend.
+                let (commit_ts, sequence) = match store.replication_cursor() {
+                    Ok(cursor) => cursor,
                     Err(error) => {
                         metrics.replication_error();
-                        tracing::warn!(%error, "replication apply failed");
+                        tracing::warn!(%error, "replication cursor read failed");
+                        continue;
                     }
+                };
+                let report = recolith_protocol::messages::ReplicationReportRequest {
+                    meta: None,
+                    follower_backend_id: store.local_backend_id().get(),
+                    commit_ts,
+                    sequence: u32::from(sequence),
+                };
+                if let Err(error) = client.replication_report(&report).await {
+                    tracing::warn!(%error, "replication cursor report failed");
                 }
             }
             Err(error) => {
