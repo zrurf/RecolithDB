@@ -742,6 +742,10 @@ impl<B: StorageBackend> DocumentStore<B> {
                     }
                     write_index_entries(&mut transaction, *bucket, &records, definition)?;
                 }
+                CatalogAlter::ReplicaLeader { .. } => {
+                    // Rotation only touches catalog metadata; the staged
+                    // catalog write above carries the change.
+                }
             }
 
             Ok(())

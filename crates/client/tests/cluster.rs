@@ -226,11 +226,13 @@ async fn routes_operations_to_the_serving_backend() {
         leader_backend.clone(),
     )
     .with_local_backend_id(BackendId::new(1));
-    let follower_store = DocumentStore::new(
-        Arc::new(catalog(&[(1, address_a.clone()), (2, address_b.clone())])),
-        follower_backend.clone(),
-    )
-    .with_local_backend_id(BackendId::new(2));
+    let follower_store = Arc::new(
+        DocumentStore::new(
+            Arc::new(catalog(&[(1, address_a.clone()), (2, address_b.clone())])),
+            follower_backend.clone(),
+        )
+        .with_local_backend_id(BackendId::new(2)),
+    );
     tokio::spawn(serve(
         listener_a,
         ServerConfig::new(address_a.parse().expect("addr a")),
@@ -239,7 +241,14 @@ async fn routes_operations_to_the_serving_backend() {
     tokio::spawn(serve(
         listener_b,
         ServerConfig::new(address_b.parse().expect("addr b")),
-        Arc::new(follower_store),
+        Arc::clone(&follower_store),
+    ));
+    tokio::spawn(recolith_server::run_replication_follower(
+        Arc::clone(&follower_store),
+        address_a.clone(),
+        None,
+        50,
+        Arc::new(recolith_server::ServerMetrics::new()),
     ));
 
     // Discovery runs through the follower seed; the leader connection is
@@ -308,13 +317,33 @@ async fn routes_operations_to_the_serving_backend() {
             .record
             .is_none()
     );
+    // Wait for the replication worker to deliver the record to server B.
+    let mut replicated = false;
+    for _ in 0..40 {
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        if follower_client
+            .bucket_get(&get)
+            .await
+            .expect("follower read")
+            .record
+            .is_some()
+        {
+            replicated = true;
+            break;
+        }
+    }
+    assert!(replicated, "replication never reached the follower");
+
+    // With follower reads allowed, the cluster client routes to server B and
+    // observes the replicated data.
+    cluster.set_read_preference(recolith_client::ReadPreference::FollowersAllowed);
     let routed = cluster
         .bucket_get(&BucketGetRequest {
             meta: None,
             id: Some(bucket_record(1, 1, b"k1")),
         })
         .await
-        .expect("cluster read routes to the leader");
+        .expect("follower-routed read");
     assert!(routed.record.is_some());
 
     // A document on a single-fragment collection routes to the leader too.

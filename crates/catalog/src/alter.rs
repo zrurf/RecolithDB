@@ -1,10 +1,11 @@
 //! Catalog object alteration.
 
-use recolith_common::{BucketId, CatalogGeneration, IndexId, SchemaVersion};
+use recolith_common::{BackendId, BucketId, CatalogGeneration, IndexId, SchemaVersion};
 use recolith_model::{Bucket, IndexDefinition};
 
 use crate::catalog::{Catalog, CatalogSnapshot, validate_index};
 use crate::error::{CatalogError, Result};
+use crate::placement::ReplicaRole;
 
 /// One catalog object to alter.
 #[derive(Clone, Debug)]
@@ -24,6 +25,13 @@ pub enum CatalogAlter {
         index: IndexId,
         /// New definition.
         definition: IndexDefinition,
+    },
+    /// Promotes a follower of a bucket's replica set to leader.
+    ReplicaLeader {
+        /// Bucket whose replica set rotates.
+        bucket: BucketId,
+        /// Follower to promote.
+        backend: BackendId,
     },
 }
 
@@ -45,6 +53,9 @@ impl Catalog {
                 index,
                 definition,
             } => redefine_index(&mut snapshot, bucket, index, definition)?,
+            CatalogAlter::ReplicaLeader { bucket, backend } => {
+                rotate_replica_leader(&mut snapshot, bucket, backend)?
+            }
         }
         snapshot.generation = CatalogGeneration::new(snapshot.generation.get().saturating_add(1));
 
@@ -117,6 +128,39 @@ fn redefine_index(
         .ok_or(CatalogError::NotFound("schema"))?;
     validate_index(schema, &definition)?;
     indexes.insert(index_id, definition);
+
+    Ok(())
+}
+
+fn rotate_replica_leader(
+    snapshot: &mut CatalogSnapshot,
+    bucket_id: BucketId,
+    backend: BackendId,
+) -> Result<()> {
+    let replica_set =
+        snapshot
+            .replica_sets
+            .get_mut(&bucket_id)
+            .ok_or(CatalogError::InvalidPlacement(format!(
+                "bucket {bucket_id} has no replica set"
+            )))?;
+    let members = replica_set.members_mut();
+    if !members
+        .iter()
+        .any(|member| member.backend_id() == backend && member.role() == ReplicaRole::Follower)
+    {
+        return Err(CatalogError::InvalidPlacement(format!(
+            "backend {backend} is not a follower of the replica set"
+        )));
+    }
+    for member in members.iter_mut() {
+        if member.backend_id() == backend {
+            *member = crate::placement::ReplicaMember::new(backend, ReplicaRole::Leader);
+        } else if member.role() == ReplicaRole::Leader {
+            *member =
+                crate::placement::ReplicaMember::new(member.backend_id(), ReplicaRole::Follower);
+        }
+    }
 
     Ok(())
 }

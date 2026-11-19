@@ -10,8 +10,9 @@ use recolith_protocol::messages::{
     CatalogDropRequest, CatalogIndexTarget, CollectionDefinition, FieldConversion, FieldMapping,
     FragmentCardinality, FragmentDefinition, IndexDefinition, IndexKind, KeyFieldDefinition,
     KeyFieldType, KeyspaceDefinition, PlacementDefinition, RedefineIndex, ReplicaMemberDefinition,
-    ReplicaRole, ReplicaSetDefinition, RequestMeta, SchemaDefinition, SchemaMigration,
-    SetBucketSchema, Value, catalog_alter_request, catalog_drop_request, field_mapping,
+    ReplicaRole, ReplicaSetDefinition, RequestMeta, RotateReplicaLeader, SchemaDefinition,
+    SchemaMigration, SetBucketSchema, Value, catalog_alter_request, catalog_drop_request,
+    field_mapping,
 };
 
 use crate::args::CatalogCommand;
@@ -62,6 +63,21 @@ pub(crate) fn request(command: CatalogCommand) -> Result<CatalogRequest, CliErro
                     kind: index_kind(&kind)? as i32,
                     fields,
                 })),
+            }));
+        }
+        CatalogCommand::AlterReplicaLeader {
+            bucket_id,
+            backend_id,
+            catalog_generation,
+        } => {
+            return Ok(CatalogRequest::Alter(CatalogAlterRequest {
+                meta: meta(catalog_generation),
+                change: Some(catalog_alter_request::Change::RotateLeader(
+                    RotateReplicaLeader {
+                        bucket_id,
+                        backend_id,
+                    },
+                )),
             }));
         }
         CatalogCommand::Apply {

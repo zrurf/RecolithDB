@@ -10,7 +10,7 @@ mod error;
 mod tls;
 
 pub use batch::{BatchOperation, BatchResult};
-pub use cluster::{ClusterClient, ClusterConfig};
+pub use cluster::{ClusterClient, ClusterConfig, ReadPreference};
 pub use config::{ClientConfig, TlsClientConfig};
 pub use connection::Client;
 pub use error::ClientError;

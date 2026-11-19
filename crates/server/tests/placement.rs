@@ -409,3 +409,93 @@ fn catalog_with_replicas() -> recolith_catalog::Catalog {
         .expect("replica set");
     replica_catalog
 }
+
+#[test]
+fn replica_leader_rotation_follows_enforcement() {
+    use recolith_catalog::{ReplicaMember, ReplicaRole, ReplicaSet};
+
+    let replica_catalog = catalog();
+    replica_catalog
+        .register_backend(recolith_catalog::BackendDescriptor::new(
+            BackendId::new(7),
+            "node-a",
+            "10.0.0.7:7420",
+        ))
+        .expect("backend a");
+    replica_catalog
+        .register_backend(recolith_catalog::BackendDescriptor::new(
+            BackendId::new(8),
+            "node-b",
+            "10.0.0.8:7420",
+        ))
+        .expect("backend b");
+    replica_catalog
+        .set_replicas(ReplicaSet::new(
+            BucketId::new(1),
+            "us-east",
+            vec![
+                ReplicaMember::new(BackendId::new(7), ReplicaRole::Leader),
+                ReplicaMember::new(BackendId::new(8), ReplicaRole::Follower),
+            ],
+        ))
+        .expect("replica set");
+    let backend = Arc::new(MemoryBackend::new());
+    let leader_a = DocumentStore::new(Arc::new(replica_catalog), backend.clone())
+        .with_local_backend_id(BackendId::new(7));
+    let leader_b = DocumentStore::new(Arc::new(catalog_with_replicas()), backend.clone())
+        .with_local_backend_id(BackendId::new(8));
+
+    let write = DocumentWrite::new(CollectionId::new(1), key(1), PartitionId::new(0))
+        .with_fragment(profile_fragment("alex"));
+    leader_a.write(&write).expect("leader a write");
+    assert!(matches!(
+        leader_b.write(&write),
+        Err(DocumentError::PlacementRejected { backend, .. }) if backend == BackendId::new(7)
+    ));
+
+    // Rotate leadership to backend 8 through the catalog alter path.
+    leader_a
+        .alter_catalog(
+            recolith_catalog::CatalogAlter::ReplicaLeader {
+                bucket: BucketId::new(1),
+                backend: BackendId::new(8),
+            },
+            None,
+            None,
+        )
+        .expect("rotate leader");
+
+    // Enforcement follows automatically on both processes.
+    let rotated_catalog = leader_a.catalog_snapshot().expect("snapshot").clone();
+    let rotated_store = DocumentStore::new(
+        Arc::new(recolith_catalog::Catalog::restore(rotated_catalog).expect("restore")),
+        backend,
+    )
+    .with_local_backend_id(BackendId::new(8));
+    rotated_store.write(&write).expect("new leader write");
+    assert!(matches!(
+        leader_a.write(&write),
+        Err(DocumentError::PlacementRejected { backend, .. }) if backend == BackendId::new(8)
+    ));
+
+    // Rotating to a non-member or the current leader fails.
+    let second_catalog = catalog_with_replicas();
+    second_catalog
+        .alter_object(recolith_catalog::CatalogAlter::ReplicaLeader {
+            bucket: BucketId::new(1),
+            backend: BackendId::new(9),
+        })
+        .expect_err("non-member rejected");
+    second_catalog
+        .alter_object(recolith_catalog::CatalogAlter::ReplicaLeader {
+            bucket: BucketId::new(1),
+            backend: BackendId::new(7),
+        })
+        .expect_err("already leader rejected");
+    second_catalog
+        .alter_object(recolith_catalog::CatalogAlter::ReplicaLeader {
+            bucket: BucketId::new(2),
+            backend: BackendId::new(7),
+        })
+        .expect_err("no replica set rejected");
+}

@@ -131,6 +131,11 @@ impl ReplicaSet {
         &self.members
     }
 
+    /// Returns the set members mutably.
+    pub fn members_mut(&mut self) -> &mut [ReplicaMember] {
+        &mut self.members
+    }
+
     /// Returns the leader backend.
     ///
     /// Validation guarantees exactly one leader, so this falls back to the

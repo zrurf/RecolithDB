@@ -744,6 +744,13 @@ fn alter_change(
             },
             None,
         )),
+        Some(messages::catalog_alter_request::Change::RotateLeader(change)) => Ok((
+            CatalogAlter::ReplicaLeader {
+                bucket: BucketId::new(change.bucket_id),
+                backend: BackendId::new(change.backend_id),
+            },
+            None,
+        )),
         None => Err(OperationError::invalid("catalog alter change is required")),
     }
 }
@@ -790,6 +797,9 @@ fn authorize_catalog_alter(
 ) -> Result<(), OperationError> {
     match alter {
         CatalogAlter::BucketSchema { bucket, .. } | CatalogAlter::Index { bucket, .. } => {
+            require_admin(principal, keyspace_for_bucket(snapshot, *bucket)?, "*")
+        }
+        CatalogAlter::ReplicaLeader { bucket, .. } => {
             require_admin(principal, keyspace_for_bucket(snapshot, *bucket)?, "*")
         }
     }

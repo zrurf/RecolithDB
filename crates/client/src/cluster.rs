@@ -23,6 +23,18 @@ use crate::config::ClientConfig;
 use crate::connection::Client;
 use crate::error::ClientError;
 
+/// Where read operations are routed.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum ReadPreference {
+    /// Always read from the leader (default). Leader reads observe the most
+    /// recent committed data.
+    #[default]
+    LeaderOnly,
+    /// Read from a follower when one is connected; falls back to the leader.
+    /// Followers serve replicated data and may lag the leader.
+    FollowersAllowed,
+}
+
 /// Seed configuration for cluster discovery.
 #[derive(Clone, Debug)]
 pub struct ClusterConfig {
@@ -39,6 +51,7 @@ pub struct ClusterClient {
     connections: BTreeMap<u64, Client>,
     topology: ClusterResponse,
     collections: BTreeMap<u64, CollectionMetadata>,
+    read_preference: ReadPreference,
 }
 
 impl ClusterClient {
@@ -77,6 +90,7 @@ impl ClusterClient {
             connections,
             topology,
             collections: BTreeMap::new(),
+            read_preference: ReadPreference::default(),
         })
     }
 
@@ -90,6 +104,11 @@ impl ClusterClient {
     #[must_use]
     pub const fn local_backend_id(&self) -> u64 {
         self.topology.local_backend_id
+    }
+
+    /// Sets where read operations route. Writes always go to the leader.
+    pub fn set_read_preference(&mut self, preference: ReadPreference) {
+        self.read_preference = preference;
     }
 
     /// Re-fetches the topology and updates the routed view. Existing backend
@@ -160,7 +179,7 @@ impl ClusterClient {
         &mut self,
         request: &BucketGetRequest,
     ) -> Result<BucketGetResponse, ClientError> {
-        let target = self.bucket_target(request.id.as_ref(), 0);
+        let target = self.bucket_target(request.id.as_ref(), 0, true);
         let client = self.connection(target)?;
         client.bucket_get(request).await
     }
@@ -175,7 +194,7 @@ impl ClusterClient {
         &mut self,
         request: &BucketPutRequest,
     ) -> Result<BucketPutResponse, ClientError> {
-        let target = self.bucket_target(request.id.as_ref(), 0);
+        let target = self.bucket_target(request.id.as_ref(), 0, false);
         let client = self.connection(target)?;
         client.bucket_put(request).await
     }
@@ -190,7 +209,7 @@ impl ClusterClient {
         &mut self,
         request: &BucketDeleteRequest,
     ) -> Result<BucketDeleteResponse, ClientError> {
-        let target = self.bucket_target(request.id.as_ref(), 0);
+        let target = self.bucket_target(request.id.as_ref(), 0, false);
         let client = self.connection(target)?;
         client.bucket_delete(request).await
     }
@@ -205,7 +224,7 @@ impl ClusterClient {
         &mut self,
         request: &BucketScanRequest,
     ) -> Result<BucketScanResponse, ClientError> {
-        let target = self.bucket_target(None, request.bucket_id);
+        let target = self.bucket_target(None, request.bucket_id, true);
         let client = self.connection(target)?;
         client.bucket_scan(request).await
     }
@@ -265,7 +284,7 @@ impl ClusterClient {
     /// `id` (by identifier or keyspace-qualified name). Unresolvable and
     /// unplaced buckets route to the local backend so the server owns the
     /// error.
-    fn bucket_target(&self, id: Option<&BucketRecordId>, bucket_id: u64) -> u64 {
+    fn bucket_target(&self, id: Option<&BucketRecordId>, bucket_id: u64, read: bool) -> u64 {
         let local = self.topology.local_backend_id;
         let (bucket_id, keyspace, name) = match id {
             Some(id) if id.bucket_id != 0 => (id.bucket_id, None, None),
@@ -306,10 +325,22 @@ impl ClusterClient {
             return local;
         };
         if serving.unplaced {
-            local
-        } else {
-            serving.leader
+            return local;
         }
+        if read
+            && self.read_preference == ReadPreference::FollowersAllowed
+            && !serving.followers.is_empty()
+        {
+            // Prefer a follower that is connected; fall back to the leader.
+            if let Some(follower) = serving
+                .followers
+                .iter()
+                .find(|follower| self.connections.contains_key(follower))
+            {
+                return *follower;
+            }
+        }
+        serving.leader
     }
 
     /// Resolves the leader for a collection by describing it once and caching

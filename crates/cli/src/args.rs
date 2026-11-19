@@ -290,6 +290,18 @@ pub enum CatalogCommand {
         #[arg(long, default_value_t = 0)]
         catalog_generation: u64,
     },
+    /// Promotes a follower of a bucket's replica set to leader.
+    AlterReplicaLeader {
+        /// Bucket identifier.
+        #[arg(long)]
+        bucket_id: u64,
+        /// Backend identifier of the follower to promote.
+        #[arg(long)]
+        backend_id: u64,
+        /// Expected catalog generation; zero disables the check.
+        #[arg(long, default_value_t = 0)]
+        catalog_generation: u64,
+    },
     /// Drops an index and optionally its entries.
     DropIndex {
         /// Bucket identifier.

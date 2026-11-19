@@ -929,7 +929,13 @@ message CatalogAlterRequest {
   oneof change {
     SetBucketSchema bucket_schema = 2;
     RedefineIndex index = 3;
+    RotateReplicaLeader rotate_leader = 4;
   }
+}
+
+message RotateReplicaLeader {
+  uint64 bucket_id = 1;
+  uint64 backend_id = 2;
 }
 
 message CatalogAlterResponse {
