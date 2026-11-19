@@ -12,11 +12,12 @@ use recolith_protocol::messages::{
     BucketDeleteRequest, BucketDeleteResponse, BucketGetRequest, BucketGetResponse,
     BucketPutRequest, BucketPutResponse, BucketScanRequest, BucketScanResponse,
     CatalogAlterRequest, CatalogAlterResponse, CatalogApplyRequest, CatalogApplyResponse,
-    CatalogDropRequest, CatalogDropResponse, DescribeCollectionRequest, DescribeCollectionResponse,
-    DocumentDeleteRequest, DocumentDeleteResponse, DocumentGetRequest, DocumentGetResponse,
-    DocumentPutRequest, DocumentPutResponse, ErrorResponse, ExplainRequest, ExplainResponse,
-    GoAway, HelloRequest, PingRequest, PingResponse, QueryChunk, QueryRequest, QueryResponse,
-    QueryStreamRequest, SecurityMode, WelcomeResponse, WorkflowCancelRequest, WorkflowListRequest,
+    CatalogDropRequest, CatalogDropResponse, ClusterRequest, ClusterResponse,
+    DescribeCollectionRequest, DescribeCollectionResponse, DocumentDeleteRequest,
+    DocumentDeleteResponse, DocumentGetRequest, DocumentGetResponse, DocumentPutRequest,
+    DocumentPutResponse, ErrorResponse, ExplainRequest, ExplainResponse, GoAway, HelloRequest,
+    PingRequest, PingResponse, QueryChunk, QueryRequest, QueryResponse, QueryStreamRequest,
+    SecurityMode, WelcomeResponse, WorkflowCancelRequest, WorkflowListRequest,
     WorkflowListResponse, WorkflowResolveRequest, WorkflowResolveResponse, WorkflowStartRequest,
     WorkflowStartResponse, WorkflowStatusRequest, WorkflowStatusResponse, compression_bit,
     encoding_bit, feature, opcode, status,
@@ -443,6 +444,28 @@ impl Client {
             .await?;
         BucketScanResponse::decode(body.as_slice()).map_err(|_| {
             ClientError::UnexpectedResponse("malformed BUCKET_SCAN response".to_owned())
+        })
+    }
+
+    /// Returns the cluster topology derived from the catalog.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ClientError`] when the exchange fails.
+    pub async fn describe_cluster(
+        &mut self,
+        request: &ClusterRequest,
+    ) -> Result<ClusterResponse, ClientError> {
+        self.require_feature(feature::CLUSTER_TOPOLOGY, "cluster topology")?;
+        let body = self
+            .request(
+                opcode::DESCRIBE_CLUSTER,
+                opcode::DESCRIBE_CLUSTER,
+                &request.encode_to_vec(),
+            )
+            .await?;
+        ClusterResponse::decode(body.as_slice()).map_err(|_| {
+            ClientError::UnexpectedResponse("malformed DESCRIBE_CLUSTER response".to_owned())
         })
     }
 

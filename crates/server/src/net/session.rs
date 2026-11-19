@@ -15,11 +15,11 @@ use recolith_protocol::frame::{
 use recolith_protocol::messages::{
     AggregateRequest, AuthMethod, AuthResult, BackupRequest, BucketDeleteRequest, BucketGetRequest,
     BucketPutRequest, BucketScanRequest, CatalogAlterRequest, CatalogApplyRequest,
-    CatalogDropRequest, DescribeCollectionRequest, DocumentDeleteRequest, DocumentGetRequest,
-    DocumentPutRequest, ErrorResponse, ExplainRequest, GoAway, HelloRequest, PingRequest,
-    PingResponse, QueryChunk, QueryRequest, QueryStreamRequest, SecurityMode, WelcomeResponse,
-    WorkflowCancelRequest, WorkflowListRequest, WorkflowResolveRequest, WorkflowStartRequest,
-    WorkflowStatusRequest, compression_bit, feature, opcode, status,
+    CatalogDropRequest, ClusterRequest, DescribeCollectionRequest, DocumentDeleteRequest,
+    DocumentGetRequest, DocumentPutRequest, ErrorResponse, ExplainRequest, GoAway, HelloRequest,
+    PingRequest, PingResponse, QueryChunk, QueryRequest, QueryStreamRequest, SecurityMode,
+    WelcomeResponse, WorkflowCancelRequest, WorkflowListRequest, WorkflowResolveRequest,
+    WorkflowStartRequest, WorkflowStatusRequest, compression_bit, feature, opcode, status,
 };
 use recolith_security::{Principal, unix_seconds};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -166,7 +166,8 @@ pub(crate) async fn run<B: StorageBackend, S: AsyncRead + AsyncWrite + Unpin + S
             | feature::DOCUMENT_DELETE
             | feature::TTL
             | feature::WORKFLOW
-            | feature::BUCKET_OPS,
+            | feature::BUCKET_OPS
+            | feature::CLUSTER_TOPOLOGY,
         max_frame_size: u32::try_from(max_frame_size).unwrap_or(u32::MAX),
         max_batch_subframes: u32::try_from(max_batch_subframes).unwrap_or(u32::MAX),
         max_batch_bytes: u32::try_from(max_batch_bytes).unwrap_or(u32::MAX),
@@ -270,6 +271,7 @@ pub(crate) async fn run<B: StorageBackend, S: AsyncRead + AsyncWrite + Unpin + S
             | opcode::BUCKET_PUT
             | opcode::BUCKET_DELETE
             | opcode::BUCKET_SCAN
+            | opcode::DESCRIBE_CLUSTER
             | opcode::CATALOG_APPLY
             | opcode::CATALOG_DROP
             | opcode::CATALOG_ALTER => {
@@ -487,6 +489,11 @@ async fn execute<B: StorageBackend>(
             let request = BucketScanRequest::decode(body.as_slice())
                 .map_err(|_| OperationError::invalid("malformed BUCKET_SCAN payload"))?;
             operations::bucket_scan(&store, &principal, request)
+        }
+        opcode::DESCRIBE_CLUSTER => {
+            let request = ClusterRequest::decode(body.as_slice())
+                .map_err(|_| OperationError::invalid("malformed DESCRIBE_CLUSTER payload"))?;
+            operations::describe_cluster(&store, &principal, request)
         }
         opcode::DESCRIBE_COLLECTION => {
             let request = DescribeCollectionRequest::decode(body.as_slice())

@@ -1,8 +1,8 @@
 use recolith_protocol::messages::{
     AggregateColumn, AggregateFunction, AggregateResponse, BackupResponse, BucketRecord,
-    CollectionMetadata, DocumentResult, ExplainFilterOp, ExplainResponse, FragmentCardinality,
-    FragmentMetadata, FragmentResult, IndexKind, SchemaScalarType, SchemaType, Value,
-    WorkflowStatusResponse, explain_response, schema_type, value,
+    ClusterResponse, CollectionMetadata, DocumentResult, ExplainFilterOp, ExplainResponse,
+    FragmentCardinality, FragmentMetadata, FragmentResult, IndexKind, SchemaScalarType, SchemaType,
+    Value, WorkflowStatusResponse, explain_response, schema_type, value,
 };
 
 use crate::hex;
@@ -578,6 +578,54 @@ pub fn format_bucket_record(record: &BucketRecord) -> String {
                 .map(format_value)
                 .unwrap_or_else(|| "null".to_owned())
         ));
+    }
+
+    output
+}
+
+/// Renders the cluster topology.
+pub fn format_cluster(response: &ClusterResponse) -> String {
+    let mut output = String::new();
+    output.push_str(&format!(
+        "catalog generation {} (local backend {})
+",
+        response.catalog_generation, response.local_backend_id
+    ));
+    output.push_str(
+        "backends:
+",
+    );
+    for backend in &response.backends {
+        output.push_str(&format!(
+            "  {} {} {}
+",
+            backend.backend_id, backend.name, backend.address
+        ));
+    }
+    output.push_str(
+        "buckets:
+",
+    );
+    for bucket in &response.buckets {
+        if bucket.unplaced {
+            output.push_str(&format!(
+                "  {} unplaced
+",
+                bucket.bucket_id
+            ));
+        } else {
+            let followers = bucket
+                .followers
+                .iter()
+                .map(|id| id.to_string())
+                .collect::<Vec<_>>()
+                .join(", ");
+            output.push_str(&format!(
+                "  {} leader {} followers [{}] local-write {}
+",
+                bucket.bucket_id, bucket.leader, followers, bucket.local_write
+            ));
+        }
     }
 
     output

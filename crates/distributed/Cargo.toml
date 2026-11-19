@@ -15,3 +15,6 @@ recolith-transaction.workspace = true
 
 [lints]
 workspace = true
+
+[dev-dependencies]
+recolith-schema.workspace = true

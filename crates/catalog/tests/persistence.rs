@@ -12,7 +12,8 @@ use recolith_schema::{Field, RecordSchema, Type};
 
 use recolith_catalog::store::CATALOG_PREFIX;
 use recolith_catalog::{
-    BucketPlacement, Catalog, ReplicaMember, ReplicaRole, ReplicaSet, load_catalog, save_catalog,
+    BackendDescriptor, BucketPlacement, Catalog, ReplicaMember, ReplicaRole, ReplicaSet,
+    load_catalog, save_catalog,
 };
 
 fn schema(version: u32, optional: bool) -> RecordSchema {
@@ -182,6 +183,20 @@ fn saves_and_loads_replica_sets() {
             ),
         )
         .expect("bucket");
+    catalog
+        .register_backend(BackendDescriptor::new(
+            BackendId::new(1),
+            "node-a",
+            "10.0.0.1:7420",
+        ))
+        .expect("backend a");
+    catalog
+        .register_backend(BackendDescriptor::new(
+            BackendId::new(2),
+            "node-b",
+            "10.0.0.2:7420",
+        ))
+        .expect("backend b");
     catalog
         .set_replicas(ReplicaSet::new(
             BucketId::new(2),

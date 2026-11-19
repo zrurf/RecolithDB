@@ -3,12 +3,13 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 use recolith_common::{
-    BucketId, CatalogGeneration, CollectionId, FieldId, IndexId, KeyspaceId, SchemaId,
+    BackendId, BucketId, CatalogGeneration, CollectionId, FieldId, IndexId, KeyspaceId, SchemaId,
     SchemaVersion,
 };
 use recolith_model::{Bucket, Collection, IndexDefinition, IndexKind, Keyspace};
 use recolith_schema::{RecordSchema, Type};
 
+use crate::backend::BackendDescriptor;
 use crate::error::{CatalogError, Result};
 use crate::placement::{BucketPlacement, ReplicaRole, ReplicaSet};
 use crate::schema_registry::{SchemaRegistry, SchemaSnapshot};
@@ -32,6 +33,8 @@ pub struct CatalogSnapshot {
     pub placements: BTreeMap<BucketId, BucketPlacement>,
     /// Replica sets per bucket.
     pub replica_sets: BTreeMap<BucketId, ReplicaSet>,
+    /// Registered backend descriptors.
+    pub backends: BTreeMap<BackendId, BackendDescriptor>,
     /// Schema snapshot.
     pub schemas: SchemaSnapshot,
 }
@@ -64,6 +67,7 @@ struct CatalogState {
     indexes: BTreeMap<BucketId, BTreeMap<IndexId, IndexDefinition>>,
     placements: BTreeMap<BucketId, BucketPlacement>,
     replica_sets: BTreeMap<BucketId, ReplicaSet>,
+    backends: BTreeMap<BackendId, BackendDescriptor>,
 }
 
 /// Local catalog with generation tracking.
@@ -319,6 +323,12 @@ impl Catalog {
                     member.backend_id()
                 )));
             }
+            if !state.backends.contains_key(&member.backend_id()) {
+                return Err(CatalogError::InvalidReference(format!(
+                    "replica set member references unregistered backend {}",
+                    member.backend_id()
+                )));
+            }
         }
         state
             .replica_sets
@@ -336,6 +346,54 @@ impl Catalog {
     /// Returns [`CatalogError`] when the catalog state cannot be read.
     pub fn replica_set(&self, bucket: BucketId) -> Result<Option<ReplicaSet>> {
         Ok(self.read()?.replica_sets.get(&bucket).cloned())
+    }
+
+    /// Registers a backend descriptor and advances the catalog generation.
+    ///
+    /// Backend descriptors are cluster-level objects and are not affected by
+    /// keyspace or bucket drops.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CatalogError`] for duplicate identifiers or names and for
+    /// empty names or addresses.
+    pub fn register_backend(&self, descriptor: BackendDescriptor) -> Result<()> {
+        let mut state = self.write()?;
+        if state.backends.contains_key(&descriptor.backend_id()) {
+            return Err(CatalogError::Duplicate("backend"));
+        }
+        if descriptor.name().is_empty() {
+            return Err(CatalogError::InvalidReference(
+                "backend name must not be empty".to_owned(),
+            ));
+        }
+        if descriptor.address().is_empty() {
+            return Err(CatalogError::InvalidReference(
+                "backend address must not be empty".to_owned(),
+            ));
+        }
+        if state
+            .backends
+            .values()
+            .any(|existing| existing.name() == descriptor.name())
+        {
+            return Err(CatalogError::Duplicate("backend name"));
+        }
+
+        state.backends.insert(descriptor.backend_id(), descriptor);
+        drop(state);
+        self.bump();
+
+        Ok(())
+    }
+
+    /// Returns one backend descriptor.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CatalogError`] when the catalog state cannot be read.
+    pub fn backend(&self, backend_id: BackendId) -> Result<Option<BackendDescriptor>> {
+        Ok(self.read()?.backends.get(&backend_id).cloned())
     }
 
     /// Registers a schema version and advances the catalog generation.
@@ -395,6 +453,7 @@ impl Catalog {
             indexes: state.indexes.clone(),
             placements: state.placements.clone(),
             replica_sets: state.replica_sets.clone(),
+            backends: state.backends.clone(),
             schemas,
         })
     }
@@ -537,6 +596,7 @@ impl Catalog {
                 indexes: snapshot.indexes,
                 placements: snapshot.placements,
                 replica_sets: snapshot.replica_sets,
+                backends: snapshot.backends,
             }),
             schema_registry,
             generation: AtomicU64::new(snapshot.generation.get()),

@@ -61,6 +61,16 @@ policy = "managed"
 schema_id = 1
 schema_version = 1
 
+[[backends]]
+id = 5
+name = "node-a"
+address = "10.0.0.5:7420"
+
+[[backends]]
+id = 6
+name = "node-b"
+address = "10.0.0.6:7420"
+
 [[replicas]]
 bucket_id = 2
 affinity_group = "us-west"
@@ -106,7 +116,7 @@ fn builds_catalog_from_definitions() {
     assert_eq!(snapshot.buckets.len(), 2);
     assert_eq!(snapshot.collections.len(), 1);
     assert_eq!(snapshot.schemas.schemas.len(), 1);
-    assert_eq!(catalog.generation().get(), 8);
+    assert_eq!(catalog.generation().get(), 10);
 }
 
 #[test]
@@ -186,4 +196,11 @@ fn builds_catalog_with_replica_set_from_definitions() {
     assert_eq!(replica_set.affinity_group(), "us-west");
     assert_eq!(replica_set.leader(), recolith_common::BackendId::new(5));
     assert_eq!(replica_set.members().len(), 2);
+
+    let backend = snapshot
+        .backends
+        .get(&recolith_common::BackendId::new(5))
+        .expect("backend");
+    assert_eq!(backend.name(), "node-a");
+    assert_eq!(backend.address(), "10.0.0.5:7420");
 }

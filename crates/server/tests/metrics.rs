@@ -98,3 +98,11 @@ fn tracks_bucket_operation_counters_and_latency() {
     assert_eq!(snapshot.bucket_scan_latency.count, 1);
     assert_eq!(snapshot.bucket_get_latency.p99_micros, 64);
 }
+
+#[test]
+fn tracks_cluster_describe_counter() {
+    let metrics = ServerMetrics::new();
+    metrics.request(opcode::DESCRIBE_CLUSTER);
+
+    assert_eq!(metrics.snapshot().cluster_describes, 1);
+}

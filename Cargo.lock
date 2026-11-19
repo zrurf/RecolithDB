@@ -920,6 +920,7 @@ dependencies = [
  "recolith-catalog",
  "recolith-common",
  "recolith-model",
+ "recolith-schema",
  "recolith-storage",
  "recolith-transaction",
 ]

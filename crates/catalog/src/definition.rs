@@ -13,6 +13,7 @@ use serde::Deserialize;
 use thiserror::Error;
 
 use crate::apply::{CatalogChanges, PlacementChange};
+use crate::backend::BackendDescriptor;
 use crate::catalog::Catalog;
 use crate::error::CatalogError;
 use crate::placement::{ReplicaMember, ReplicaRole, ReplicaSet};
@@ -34,6 +35,8 @@ pub struct CatalogDefinition {
     pub placements: Vec<PlacementChange>,
     /// Replica sets to assign.
     pub replicas: Vec<ReplicaSet>,
+    /// Backend descriptors to register.
+    pub backends: Vec<BackendDescriptor>,
 }
 
 /// Schema definition carrying source IDL.
@@ -109,6 +112,7 @@ impl CatalogDefinition {
             && file.indexes.is_empty()
             && file.placements.is_empty()
             && file.replicas.is_empty()
+            && file.backends.is_empty()
         {
             return Err(DefinitionError::Empty);
         }
@@ -210,6 +214,17 @@ impl CatalogDefinition {
                 affinity_group: placement.affinity_group,
             })
             .collect();
+        let backends = file
+            .backends
+            .into_iter()
+            .map(|backend| {
+                BackendDescriptor::new(
+                    recolith_common::BackendId::new(backend.id),
+                    backend.name,
+                    backend.address,
+                )
+            })
+            .collect();
         let replicas = file
             .replicas
             .into_iter()
@@ -239,6 +254,7 @@ impl CatalogDefinition {
             indexes,
             placements,
             replicas,
+            backends,
         })
     }
 
@@ -273,6 +289,7 @@ impl CatalogDefinition {
             indexes: self.indexes,
             placements: self.placements,
             replicas: self.replicas,
+            backends: self.backends,
         })
     }
 
@@ -307,6 +324,8 @@ struct DefinitionFile {
     placements: Vec<PlacementConfig>,
     #[serde(default)]
     replicas: Vec<ReplicaConfig>,
+    #[serde(default)]
+    backends: Vec<BackendConfig>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -493,4 +512,12 @@ impl From<ReplicaRoleConfig> for ReplicaRole {
             ReplicaRoleConfig::Follower => ReplicaRole::Follower,
         }
     }
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct BackendConfig {
+    id: u64,
+    name: String,
+    address: String,
 }

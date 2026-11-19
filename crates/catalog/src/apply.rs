@@ -1,5 +1,6 @@
 //! Additive catalog definition application.
 
+use crate::backend::BackendDescriptor;
 use crate::placement::{BucketPlacement, ReplicaSet};
 use recolith_common::{BackendId, BucketId, KeyspaceId};
 use recolith_model::{Bucket, Collection, IndexDefinition, Keyspace};
@@ -42,6 +43,8 @@ pub struct CatalogChanges {
     pub placements: Vec<PlacementChange>,
     /// Replica sets to assign.
     pub replicas: Vec<ReplicaSet>,
+    /// Backend descriptors to register.
+    pub backends: Vec<BackendDescriptor>,
 }
 
 impl Catalog {
@@ -132,6 +135,18 @@ impl Catalog {
                 return Err(conflict(format!("index {}", index.id())));
             }
             candidate.create_index(*bucket_id, index.clone())?;
+            changed = true;
+        }
+
+        for descriptor in &changes.backends {
+            let current = candidate.snapshot()?;
+            if let Some(existing) = current.backends.get(&descriptor.backend_id()) {
+                if *existing == *descriptor {
+                    continue;
+                }
+                return Err(conflict(format!("backend {}", descriptor.backend_id())));
+            }
+            candidate.register_backend(descriptor.clone())?;
             changed = true;
         }
 

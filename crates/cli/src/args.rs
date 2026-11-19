@@ -103,6 +103,8 @@ pub enum Command {
         /// Backup file name inside the configured server directory.
         name: String,
     },
+    /// Prints the cluster topology derived from the catalog.
+    Cluster,
     /// Reads or writes documents.
     Doc {
         /// Document command.

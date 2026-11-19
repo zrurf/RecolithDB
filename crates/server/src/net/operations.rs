@@ -6,8 +6,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use prost::Message;
 use recolith_backend::StorageBackend;
 use recolith_catalog::{
-    CatalogAlter, CatalogChanges, CatalogDrop, CatalogError, CatalogSnapshot, ReplicaMember,
-    ReplicaRole, ReplicaSet,
+    BackendDescriptor, CatalogAlter, CatalogChanges, CatalogDrop, CatalogError, CatalogSnapshot,
+    ReplicaMember, ReplicaRole, ReplicaSet,
 };
 use recolith_common::{
     BackendId, BucketId, CatalogGeneration, CollectionId, CommitTs, FieldId, FragmentId, IndexId,
@@ -23,15 +23,16 @@ use recolith_protocol::messages::{
     BucketGetResponse, BucketPutRequest, BucketPutResponse, BucketRecord, BucketRecordId,
     BucketScanRequest, BucketScanResponse, CatalogAlterRequest, CatalogAlterResponse,
     CatalogApplyRequest, CatalogApplyResponse, CatalogDropRequest, CatalogDropResponse,
-    DescribeCollectionRequest, DescribeCollectionResponse, DocumentDeleteRequest,
-    DocumentDeleteResponse, DocumentGetRequest, DocumentGetResponse, DocumentPutRequest,
-    DocumentPutResponse, DocumentResult, ExplainDocumentPlan, ExplainDrive, ExplainFieldSelection,
-    ExplainFilter, ExplainFilterOp, ExplainIndex, ExplainKeyFilter, ExplainOrder, ExplainRequest,
-    ExplainResponse, ExplainScanPlan, FragmentVersion, QueryRequest, QueryResponse, RequestMeta,
-    WorkflowCancelRequest, WorkflowDefinition, WorkflowExecutionMode, WorkflowListRequest,
-    WorkflowListResponse, WorkflowRecord, WorkflowResolveRequest, WorkflowResolveResponse,
-    WorkflowStartRequest, WorkflowStartResponse, WorkflowStatusRequest, WorkflowStatusResponse,
-    WorkflowSummary, describe_collection_request, explain_response, opcode, status, value,
+    ClusterBackend, ClusterBucket, ClusterRequest, ClusterResponse, DescribeCollectionRequest,
+    DescribeCollectionResponse, DocumentDeleteRequest, DocumentDeleteResponse, DocumentGetRequest,
+    DocumentGetResponse, DocumentPutRequest, DocumentPutResponse, DocumentResult,
+    ExplainDocumentPlan, ExplainDrive, ExplainFieldSelection, ExplainFilter, ExplainFilterOp,
+    ExplainIndex, ExplainKeyFilter, ExplainOrder, ExplainRequest, ExplainResponse, ExplainScanPlan,
+    FragmentVersion, QueryRequest, QueryResponse, RequestMeta, WorkflowCancelRequest,
+    WorkflowDefinition, WorkflowExecutionMode, WorkflowListRequest, WorkflowListResponse,
+    WorkflowRecord, WorkflowResolveRequest, WorkflowResolveResponse, WorkflowStartRequest,
+    WorkflowStartResponse, WorkflowStatusRequest, WorkflowStatusResponse, WorkflowSummary,
+    describe_collection_request, explain_response, opcode, status, value,
 };
 use recolith_query::error::QueryError;
 use recolith_query::{
@@ -410,6 +411,59 @@ pub(crate) fn bucket_delete<B: StorageBackend>(
         opcode: opcode::BUCKET_DELETE,
         payload: response.encode_to_vec(),
         diagnostics: diagnostics(request.meta.as_ref()).with_partition(id.partition),
+    })
+}
+
+pub(crate) fn describe_cluster<B: StorageBackend>(
+    store: &DocumentStore<B>,
+    principal: &Principal,
+    request: ClusterRequest,
+) -> Result<OperationResponse, OperationError> {
+    check_meta(store, request.meta.as_ref())?;
+    require_admin(principal, "*", "*")?;
+    let snapshot = store.catalog_snapshot().map_err(map_document)?;
+    let topology = recolith_distributed::ClusterTopology::from_snapshot(&snapshot);
+    let local = store.local_backend_id();
+    let mut buckets = Vec::new();
+    for (bucket_id, serving) in topology.buckets() {
+        let (leader, followers, unplaced) = match serving {
+            recolith_distributed::BucketServing::Replicated { leader, followers } => (
+                leader.get(),
+                followers.iter().map(|id| id.get()).collect(),
+                false,
+            ),
+            recolith_distributed::BucketServing::Placed { backend } => {
+                (backend.get(), Vec::new(), false)
+            }
+            recolith_distributed::BucketServing::Unplaced => (0, Vec::new(), true),
+        };
+        buckets.push(ClusterBucket {
+            bucket_id: bucket_id.get(),
+            leader,
+            followers,
+            unplaced,
+            local_write: serving.accepts_writes(local),
+        });
+    }
+    let response = ClusterResponse {
+        catalog_generation: store.catalog_generation().get(),
+        local_backend_id: local.get(),
+        backends: topology
+            .backends()
+            .values()
+            .map(|descriptor| ClusterBackend {
+                backend_id: descriptor.backend_id().get(),
+                name: descriptor.name().to_owned(),
+                address: descriptor.address().to_owned(),
+            })
+            .collect(),
+        buckets,
+    };
+
+    Ok(OperationResponse {
+        opcode: opcode::DESCRIBE_CLUSTER,
+        payload: response.encode_to_vec(),
+        diagnostics: diagnostics(request.meta.as_ref()),
     })
 }
 
@@ -851,6 +905,18 @@ fn catalog_changes(request: CatalogApplyRequest) -> Result<CatalogChanges, Opera
             affinity_group: placement.affinity_group,
         });
     }
+    for backend in request.backends {
+        if backend.name.is_empty() || backend.address.is_empty() {
+            return Err(OperationError::invalid(
+                "backend name and address must not be empty",
+            ));
+        }
+        changes.backends.push(BackendDescriptor::new(
+            BackendId::new(backend.backend_id),
+            backend.name,
+            backend.address,
+        ));
+    }
     for replica_set in request.replicas {
         if replica_set.affinity_group.is_empty() {
             return Err(OperationError::invalid(
@@ -970,6 +1036,9 @@ fn authorize_catalog_changes(
     for replica_set in &changes.replicas {
         let name = placement_keyspace(snapshot, changes, replica_set.bucket_id())?;
         require_admin(principal, name, "*")?;
+    }
+    if !changes.backends.is_empty() {
+        require_admin(principal, "*", "*")?;
     }
 
     for collection in &changes.collections {

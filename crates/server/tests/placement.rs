@@ -333,19 +333,7 @@ fn expiry_reaper_deletes_placed_documents() {
 
 #[test]
 fn replica_set_accepts_only_leader_writes() {
-    use recolith_catalog::{ReplicaMember, ReplicaRole, ReplicaSet};
-
-    let replica_catalog = catalog();
-    replica_catalog
-        .set_replicas(ReplicaSet::new(
-            BucketId::new(1),
-            "us-east",
-            vec![
-                ReplicaMember::new(BackendId::new(7), ReplicaRole::Leader),
-                ReplicaMember::new(BackendId::new(8), ReplicaRole::Follower),
-            ],
-        ))
-        .expect("replica set");
+    let replica_catalog = catalog_with_replicas();
     let backend = Arc::new(MemoryBackend::new());
     let leader = DocumentStore::new(Arc::new(replica_catalog), backend.clone())
         .with_local_backend_id(BackendId::new(7));
@@ -389,6 +377,20 @@ fn replica_set_accepts_only_leader_writes() {
 
 fn catalog_with_replicas() -> recolith_catalog::Catalog {
     let replica_catalog = catalog();
+    replica_catalog
+        .register_backend(recolith_catalog::BackendDescriptor::new(
+            BackendId::new(7),
+            "node-a",
+            "10.0.0.7:7420",
+        ))
+        .expect("backend a");
+    replica_catalog
+        .register_backend(recolith_catalog::BackendDescriptor::new(
+            BackendId::new(8),
+            "node-b",
+            "10.0.0.8:7420",
+        ))
+        .expect("backend b");
     replica_catalog
         .set_replicas(recolith_catalog::ReplicaSet::new(
             BucketId::new(1),

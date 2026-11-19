@@ -6,12 +6,12 @@ use recolith_model::{
     IndexKind as ModelIndexKind, KeyType as ModelKeyType,
 };
 use recolith_protocol::messages::{
-    BucketDefinition, BucketPolicy, CatalogAlterRequest, CatalogApplyRequest, CatalogDropRequest,
-    CatalogIndexTarget, CollectionDefinition, FieldConversion, FieldMapping, FragmentCardinality,
-    FragmentDefinition, IndexDefinition, IndexKind, KeyFieldDefinition, KeyFieldType,
-    KeyspaceDefinition, PlacementDefinition, RedefineIndex, ReplicaMemberDefinition, ReplicaRole,
-    ReplicaSetDefinition, RequestMeta, SchemaDefinition, SchemaMigration, SetBucketSchema, Value,
-    catalog_alter_request, catalog_drop_request, field_mapping,
+    BackendDefinition, BucketDefinition, BucketPolicy, CatalogAlterRequest, CatalogApplyRequest,
+    CatalogDropRequest, CatalogIndexTarget, CollectionDefinition, FieldConversion, FieldMapping,
+    FragmentCardinality, FragmentDefinition, IndexDefinition, IndexKind, KeyFieldDefinition,
+    KeyFieldType, KeyspaceDefinition, PlacementDefinition, RedefineIndex, ReplicaMemberDefinition,
+    ReplicaRole, ReplicaSetDefinition, RequestMeta, SchemaDefinition, SchemaMigration,
+    SetBucketSchema, Value, catalog_alter_request, catalog_drop_request, field_mapping,
 };
 
 use crate::args::CatalogCommand;
@@ -280,6 +280,13 @@ fn definition_request(definition: CatalogDefinition, generation: u64) -> Catalog
             bucket_id: placement.bucket_id.get(),
             backend_id: placement.backend_id.get(),
             affinity_group: placement.affinity_group.clone(),
+        });
+    }
+    for backend in definition.backends {
+        request.backends.push(BackendDefinition {
+            backend_id: backend.backend_id().get(),
+            name: backend.name().to_owned(),
+            address: backend.address().to_owned(),
         });
     }
     for replica_set in definition.replicas {

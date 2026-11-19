@@ -1,8 +1,9 @@
 use prost::Message;
 use recolith_protocol::messages::{
     AggregateColumn, AggregateFunction, AggregateRequest, AggregateResponse, AggregateRow,
-    AuthMethod, BackupRequest, BackupResponse, BucketDefinition, BucketPolicy, CatalogAlterRequest,
-    CatalogApplyRequest, CatalogDropRequest, CatalogIndexTarget, CollectionDefinition,
+    AuthMethod, BackendDefinition, BackupRequest, BackupResponse, BucketDefinition, BucketPolicy,
+    CatalogAlterRequest, CatalogApplyRequest, CatalogDropRequest, CatalogIndexTarget,
+    ClusterBackend, ClusterBucket, ClusterRequest, ClusterResponse, CollectionDefinition,
     CollectionMetadata, DescribeCollectionRequest, DescribeCollectionResponse,
     DocumentDeleteRequest, DocumentDeleteResponse, DocumentPutRequest, ExplainDrive,
     ExplainFieldSelection, ExplainFilter, ExplainFilterOp, ExplainIndex, ExplainKeyFilter,
@@ -240,6 +241,11 @@ fn roundtrips_catalog_apply_request() {
                     role: ReplicaRole::Follower as i32,
                 },
             ],
+        }],
+        backends: vec![BackendDefinition {
+            backend_id: 9,
+            name: "node-a".to_owned(),
+            address: "10.0.0.1:7420".to_owned(),
         }],
     };
 
@@ -534,4 +540,32 @@ fn roundtrips_describe_collection_request() {
     let decoded = DescribeCollectionRequest::decode(encoded.as_slice()).expect("decode");
 
     assert_eq!(decoded, request);
+}
+
+#[test]
+fn roundtrips_cluster_messages() {
+    let request = ClusterRequest { meta: None };
+    let encoded = request.encode_to_vec();
+    let decoded = ClusterRequest::decode(encoded.as_slice()).expect("decode request");
+    assert_eq!(decoded, request);
+
+    let response = ClusterResponse {
+        catalog_generation: 7,
+        local_backend_id: 1,
+        backends: vec![ClusterBackend {
+            backend_id: 1,
+            name: "node-a".to_owned(),
+            address: "10.0.0.1:7420".to_owned(),
+        }],
+        buckets: vec![ClusterBucket {
+            bucket_id: 1,
+            leader: 1,
+            followers: vec![2],
+            unplaced: false,
+            local_write: true,
+        }],
+    };
+    let encoded = response.encode_to_vec();
+    let decoded = ClusterResponse::decode(encoded.as_slice()).expect("decode response");
+    assert_eq!(decoded, response);
 }

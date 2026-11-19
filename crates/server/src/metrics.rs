@@ -76,6 +76,8 @@ pub struct MetricsSnapshot {
     pub workflows_failed: u64,
     /// Direct bucket record operations (BUCKET_GET/PUT/DELETE/SCAN).
     pub bucket_ops: u64,
+    /// DESCRIBE_CLUSTER requests.
+    pub cluster_describes: u64,
     /// PING latency.
     pub ping_latency: LatencySnapshot,
     /// DOC_GET latency.
@@ -209,6 +211,7 @@ pub struct ServerMetrics {
     workflows_compensated: AtomicU64,
     workflows_failed: AtomicU64,
     bucket_ops: AtomicU64,
+    cluster_describes: AtomicU64,
     latency: OperationLatency,
 }
 
@@ -268,6 +271,7 @@ impl ServerMetrics {
             | opcode::BUCKET_PUT
             | opcode::BUCKET_DELETE
             | opcode::BUCKET_SCAN => self.bucket_ops.fetch_add(1, Ordering::Relaxed),
+            opcode::DESCRIBE_CLUSTER => self.cluster_describes.fetch_add(1, Ordering::Relaxed),
             _ => 0,
         };
     }
@@ -357,6 +361,7 @@ impl ServerMetrics {
             workflows_compensated: self.workflows_compensated.load(Ordering::Relaxed),
             workflows_failed: self.workflows_failed.load(Ordering::Relaxed),
             bucket_ops: self.bucket_ops.load(Ordering::Relaxed),
+            cluster_describes: self.cluster_describes.load(Ordering::Relaxed),
             ping_latency: self.latency.ping.snapshot(),
             document_read_latency: self.latency.document_read.snapshot(),
             document_write_latency: self.latency.document_write.snapshot(),

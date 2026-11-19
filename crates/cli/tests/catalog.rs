@@ -72,6 +72,16 @@ policy = "managed"
 schema_id = 1
 schema_version = 1
 
+[[backends]]
+id = 5
+name = "node-a"
+address = "10.0.0.5:7420"
+
+[[backends]]
+id = 6
+name = "node-b"
+address = "10.0.0.6:7420"
+
 [[replicas]]
 bucket_id = 2
 affinity_group = "us-west"

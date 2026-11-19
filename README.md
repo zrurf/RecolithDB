@@ -99,7 +99,7 @@ RecolithDB is in early single-node development. Implemented today:
 - Process-local server metrics for sessions, requests, errors, operation counts, and per-operation latency percentiles including deletes, explains, aggregates, and backups, logged periodically and at shutdown, with slow-operation logging.
 - Bounded concurrent sessions with connection-limit overload rejection and rejection metrics.
 - HMAC-SHA256 opaque tokens, role-based collection permissions, token expiry, local token inspection, verification, fingerprint display, revocation file management, and principal-scoped idempotency.
-- Atomic catalog creation, alteration, and removal for keyspaces, schema versions, buckets, collections, indexes, placements, and replica sets, with generation checks, purge controls, synchronous index backfill, schema switching, declarative record migration, persisted reload, and leader-only write-path enforcement against a configured local backend.
+- Atomic catalog creation, alteration, and removal for keyspaces, schema versions, buckets, collections, indexes, placements, replica sets, and backend descriptors, with generation checks, purge controls, synchronous index backfill, schema switching, declarative record migration, persisted reload, leader-only write-path enforcement against a configured local backend, and a DESCRIBE_CLUSTER topology view backed by recolith-distributed.
 - Offline logical backup and restore plus online snapshot backups with checksums, entry-count validation, bounded scan batches, a restricted output directory, and overwrite protection.
 
 Not yet implemented:
@@ -422,7 +422,9 @@ backend_id = 6
 role = "follower"
 ```
 
-Validation requires the bucket to exist, at least one member, exactly one leader, and distinct backends. A replica set and a single-backend placement are mutually exclusive for the same bucket; identical reapplication is a no-op and a different membership returns `CONFLICT`. Keyspace drops cascade replica sets.
+Validation requires the bucket to exist, at least one member, exactly one leader, and distinct backends that are registered as catalog-level backend descriptors. Backends are declared in the same definition with `[[backends]]` (identifier, name, advertised `host:port` address), enter through `CATALOG_APPLY` with global admin authorization, persist across restarts, and are never dropped by keyspace or bucket removal. A replica set and a single-backend placement are mutually exclusive for the same bucket; identical reapplication is a no-op and a different membership returns `CONFLICT`. Keyspace drops cascade replica sets.
+
+`DESCRIBE_CLUSTER` (`0x0095`, `CLUSTER_TOPOLOGY` feature bit, admin on `*/*`) returns the catalog generation, the server's local backend identifier, every registered backend, and per-bucket serving views — leader, followers, unplaced flag, and whether the local backend accepts writes. The view is derived by `recolith-distributed`'s `ClusterTopology` from one catalog snapshot; the `recolith` CLI prints it with `cluster`.
 
 The server process is configured with `[placement].local_backend_id` (default `0`). Write paths — `DOC_PUT`, `DOC_DELETE`, counter increments, and `BUCKET_PUT` / `BUCKET_DELETE` — resolve each target bucket's replica set or placement and reject the operation with `FAILED_PRECONDITION` when the bucket is not served by the local backend: replica-set buckets accept writes only from the leader, placement buckets only from the placed backend; unplaced buckets are always writable, and multi-fragment writes are rejected as a whole when any target bucket is remote (such operations need explicit workflows once distribution exists). Reads, the TTL reaper, index backfill, and migration rewrites are not placement-checked so the node can always repair its local data.
 

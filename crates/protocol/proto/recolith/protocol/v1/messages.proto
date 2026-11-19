@@ -507,6 +507,31 @@ message BucketScanResponse {
   repeated BucketRecord records = 1;
 }
 
+message ClusterRequest {
+  RequestMeta meta = 1;
+}
+
+message ClusterBackend {
+  uint64 backend_id = 1;
+  string name = 2;
+  string address = 3;
+}
+
+message ClusterBucket {
+  uint64 bucket_id = 1;
+  uint64 leader = 2;
+  repeated uint64 followers = 3;
+  bool unplaced = 4;
+  bool local_write = 5;
+}
+
+message ClusterResponse {
+  uint64 catalog_generation = 1;
+  uint64 local_backend_id = 2;
+  repeated ClusterBackend backends = 3;
+  repeated ClusterBucket buckets = 4;
+}
+
 message ExplainRequest {
   RequestMeta meta = 1;
   uint32 partition = 2;
@@ -778,6 +803,13 @@ message CatalogApplyRequest {
   repeated IndexDefinition indexes = 6;
   repeated PlacementDefinition placements = 7;
   repeated ReplicaSetDefinition replicas = 8;
+  repeated BackendDefinition backends = 9;
+}
+
+message BackendDefinition {
+  uint64 backend_id = 1;
+  string name = 2;
+  string address = 3;
 }
 
 enum ReplicaRole {

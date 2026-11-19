@@ -3,7 +3,7 @@ use std::time::Duration;
 use recolith_client::{Client, ClientConfig};
 use recolith_protocol::messages::{
     AggregateRequest, BackupRequest, BucketDeleteRequest, BucketGetRequest, BucketPutRequest,
-    BucketRecordId, BucketScanRequest, CollectionMetadata, DocumentDeleteRequest,
+    BucketRecordId, BucketScanRequest, ClusterRequest, CollectionMetadata, DocumentDeleteRequest,
     DocumentGetRequest, DocumentPutRequest, ExplainRequest, FieldValue, NamedParameter,
     QueryRequest, QueryStreamRequest, RequestMeta, Value, WorkflowCancelRequest,
     WorkflowListRequest, WorkflowResolveAction, WorkflowResolveRequest, WorkflowStatusRequest,
@@ -13,8 +13,8 @@ use recolith_protocol::messages::{
 use crate::args::{Args, BucketCommand, Command, DocCommand, TokenCommand, WorkflowCommand};
 use crate::error::CliError;
 use crate::format::{
-    format_aggregate, format_backup, format_bucket_record, format_collection, format_document,
-    format_explain, format_fragments_named, format_workflow,
+    format_aggregate, format_backup, format_bucket_record, format_cluster, format_collection,
+    format_document, format_explain, format_fragments_named, format_workflow,
 };
 use crate::hex;
 use crate::metadata;
@@ -258,6 +258,12 @@ pub async fn run(args: Args) -> Result<(), CliError> {
                 }
             }
         },
+        Command::Cluster => {
+            let response = client
+                .describe_cluster(&ClusterRequest { meta: None })
+                .await?;
+            print!("{}", format_cluster(&response));
+        }
         Command::Bucket { command } => match command {
             BucketCommand::Get {
                 keyspace,

@@ -1,6 +1,6 @@
 use recolith_catalog::{
-    Catalog, CatalogChanges, CatalogError, ReplicaMember, ReplicaRole, ReplicaSet,
-    apply::PlacementChange,
+    BackendDescriptor, Catalog, CatalogChanges, CatalogError, ReplicaMember, ReplicaRole,
+    ReplicaSet, apply::PlacementChange,
 };
 use recolith_common::{
     BucketId, CollectionId, FieldId, FragmentId, IndexId, KeyspaceId, SchemaId, SchemaVersion,
@@ -58,6 +58,7 @@ fn changes() -> CatalogChanges {
         )],
         placements: Vec::new(),
         replicas: Vec::new(),
+        backends: Vec::new(),
     }
 }
 
@@ -229,6 +230,18 @@ fn applies_replica_sets_with_validation() {
         .expect("apply")
         .expect("changed");
     let mut replica_changes = changes();
+    replica_changes.backends = vec![
+        BackendDescriptor::new(
+            recolith_common::BackendId::new(5),
+            "node-a",
+            "10.0.0.5:7420",
+        ),
+        BackendDescriptor::new(
+            recolith_common::BackendId::new(6),
+            "node-b",
+            "10.0.0.6:7420",
+        ),
+    ];
     replica_changes.replicas = vec![ReplicaSet::new(
         BucketId::new(1),
         "us-east",
@@ -258,6 +271,11 @@ fn applies_replica_sets_with_validation() {
 
     // A different membership conflicts.
     let mut conflicting = replica_changes.clone();
+    conflicting.backends.push(BackendDescriptor::new(
+        recolith_common::BackendId::new(7),
+        "node-c",
+        "10.0.0.7:7420",
+    ));
     conflicting.replicas[0] = ReplicaSet::new(
         BucketId::new(1),
         "us-east",
@@ -320,6 +338,18 @@ fn applies_replica_sets_with_validation() {
             recolith_common::SchemaVersion::new(1),
         ),
     )];
+    two_leaders.backends = vec![
+        BackendDescriptor::new(
+            recolith_common::BackendId::new(5),
+            "node-a",
+            "10.0.0.5:7420",
+        ),
+        BackendDescriptor::new(
+            recolith_common::BackendId::new(6),
+            "node-b",
+            "10.0.0.6:7420",
+        ),
+    ];
     two_leaders.replicas = vec![ReplicaSet::new(
         BucketId::new(3),
         "us-east",

@@ -192,6 +192,21 @@ fn hexadecimal(bytes: &[u8]) -> String {
 }
 
 #[tokio::test]
+async fn describes_cluster_through_the_cli() {
+    let store = DocumentStore::new(
+        Arc::new(recolith_testkit::game_catalog()),
+        Arc::new(MemoryBackend::new()),
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let address = listener.local_addr().expect("address");
+    tokio::spawn(serve(listener, ServerConfig::new(address), Arc::new(store)));
+
+    run(args(address.to_string(), Command::Cluster))
+        .await
+        .expect("cluster command");
+}
+
+#[tokio::test]
 async fn tracks_workflows_through_the_cli() {
     let store = DocumentStore::new(
         Arc::new(recolith_testkit::game_catalog()),

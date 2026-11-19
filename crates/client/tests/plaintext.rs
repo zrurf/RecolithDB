@@ -7,12 +7,12 @@ use recolith_client::{BatchOperation, Client, ClientConfig, ClientError};
 use recolith_protocol::compression::CompressionAlgorithm;
 use recolith_protocol::messages::{
     AggregateRequest, BackupRequest, BucketDeleteRequest, BucketGetRequest, BucketPutRequest,
-    BucketRecordId, BucketScanRequest, DescribeCollectionRequest, DocumentDeleteRequest,
-    DocumentGetRequest, DocumentGetResponse, ExplainRequest, FieldSelection, FieldValue,
-    NamedParameter, QueryRequest, QueryStreamRequest, SecurityMode, Value, WorkflowDefinition,
-    WorkflowExecutionMode, WorkflowListRequest, WorkflowPutDocument, WorkflowResolveRequest,
-    WorkflowStartRequest, WorkflowStep, describe_collection_request, explain_response, feature,
-    opcode, status, value, workflow_step,
+    BucketRecordId, BucketScanRequest, ClusterRequest, DescribeCollectionRequest,
+    DocumentDeleteRequest, DocumentGetRequest, DocumentGetResponse, ExplainRequest, FieldSelection,
+    FieldValue, NamedParameter, QueryRequest, QueryStreamRequest, SecurityMode, Value,
+    WorkflowDefinition, WorkflowExecutionMode, WorkflowListRequest, WorkflowPutDocument,
+    WorkflowResolveRequest, WorkflowStartRequest, WorkflowStep, describe_collection_request,
+    explain_response, feature, opcode, status, value, workflow_step,
 };
 use recolith_server::ServerConfig;
 
@@ -540,6 +540,127 @@ async fn resolves_bucket_names_through_the_client() {
             ..
         }
     ));
+
+    client.close().await.expect("close");
+}
+
+#[tokio::test]
+async fn describes_cluster_through_the_client() {
+    use recolith_backend_memory::MemoryBackend;
+    use recolith_catalog::{
+        BackendDescriptor, BucketPlacement, ReplicaMember, ReplicaRole, ReplicaSet,
+    };
+    use recolith_common::{BackendId, BucketId, FieldId, KeyspaceId, SchemaId, SchemaVersion};
+    use recolith_model::{Bucket, BucketPolicy, Keyspace};
+    use recolith_server::DocumentStore;
+    use std::sync::Arc;
+
+    let catalog = recolith_catalog::Catalog::new();
+    catalog
+        .create_keyspace(Keyspace::new(KeyspaceId::new(1), "game"))
+        .expect("keyspace");
+    catalog
+        .register_schema(recolith_schema::RecordSchema::new(
+            SchemaId::new(1),
+            SchemaVersion::new(1),
+            "profile",
+            vec![recolith_schema::Field::new(
+                FieldId::new(1),
+                "name",
+                recolith_schema::Type::String,
+                false,
+            )],
+        ))
+        .expect("schema");
+    for backend in 1..=2_u64 {
+        catalog
+            .register_backend(BackendDescriptor::new(
+                BackendId::new(backend),
+                format!("node-{backend}"),
+                format!("10.0.0.{backend}:7420"),
+            ))
+            .expect("backend");
+    }
+    catalog
+        .create_bucket(
+            KeyspaceId::new(1),
+            Bucket::new(
+                BucketId::new(1),
+                "replicated",
+                8,
+                BucketPolicy::Managed,
+                SchemaId::new(1),
+                SchemaVersion::new(1),
+            ),
+        )
+        .expect("bucket");
+    catalog
+        .create_bucket(
+            KeyspaceId::new(1),
+            Bucket::new(
+                BucketId::new(2),
+                "free",
+                8,
+                BucketPolicy::Raw,
+                SchemaId::new(1),
+                SchemaVersion::new(1),
+            ),
+        )
+        .expect("raw bucket");
+    catalog
+        .set_replicas(ReplicaSet::new(
+            BucketId::new(1),
+            "us-east",
+            vec![
+                ReplicaMember::new(BackendId::new(1), ReplicaRole::Leader),
+                ReplicaMember::new(BackendId::new(2), ReplicaRole::Follower),
+            ],
+        ))
+        .expect("replica set");
+    catalog
+        .place_bucket(BucketPlacement::new(
+            BucketId::new(2),
+            BackendId::new(2),
+            "us-west",
+            8,
+        ))
+        .expect("placement");
+    let store = DocumentStore::new(Arc::new(catalog), Arc::new(MemoryBackend::new()));
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let address = listener.local_addr().expect("address");
+    tokio::spawn(recolith_server::serve(
+        listener,
+        ServerConfig::new(address),
+        Arc::new(store),
+    ));
+
+    let mut client = Client::connect(ClientConfig::new(address.to_string()))
+        .await
+        .expect("connect");
+    let response = client
+        .describe_cluster(&ClusterRequest { meta: None })
+        .await
+        .expect("describe cluster");
+    assert_eq!(response.backends.len(), 2);
+    assert_eq!(response.local_backend_id, 0);
+    let replicated = response
+        .buckets
+        .iter()
+        .find(|bucket| bucket.bucket_id == 1)
+        .expect("replicated bucket");
+    assert_eq!(replicated.leader, 1);
+    assert_eq!(replicated.followers, vec![2]);
+    assert!(!replicated.local_write);
+    let placed = response
+        .buckets
+        .iter()
+        .find(|bucket| bucket.bucket_id == 2)
+        .expect("placed bucket");
+    assert_eq!(placed.leader, 2);
+    assert!(!placed.local_write);
 
     client.close().await.expect("close");
 }

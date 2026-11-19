@@ -58,6 +58,8 @@ pub mod opcode {
     pub const BUCKET_DELETE: u16 = 0x0092;
     /// Direct bucket record scan.
     pub const BUCKET_SCAN: u16 = 0x0093;
+    /// Cluster topology description.
+    pub const DESCRIBE_CLUSTER: u16 = 0x0095;
     /// Structured error response.
     pub const ERROR: u16 = 0x0040;
     /// Session shutdown notice.
@@ -142,6 +144,8 @@ pub mod feature {
     pub const WORKFLOW: u64 = 1 << 14;
     /// Direct bucket record operations are supported.
     pub const BUCKET_OPS: u64 = 1 << 15;
+    /// Cluster topology description is supported.
+    pub const CLUSTER_TOPOLOGY: u64 = 1 << 16;
 }
 
 /// Compression algorithm bits used by the handshake.

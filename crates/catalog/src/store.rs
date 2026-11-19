@@ -20,6 +20,7 @@ const COLLECTION: &[u8] = b"collection/";
 const INDEX: &[u8] = b"index/";
 const PLACEMENT: &[u8] = b"placement/";
 const REPLICA_SET: &[u8] = b"replica/";
+const BACKEND: &[u8] = b"backend/";
 const SCHEMA: &[u8] = b"schema/";
 
 /// Loads a catalog from a backend.
@@ -46,6 +47,7 @@ pub fn load_catalog<B: StorageBackend>(backend: &B) -> Result<Catalog> {
         indexes: BTreeMap::new(),
         placements: BTreeMap::new(),
         replica_sets: BTreeMap::new(),
+        backends: BTreeMap::new(),
         schemas: crate::schema_registry::SchemaSnapshot::default(),
     };
     let mut generation = None;
@@ -112,6 +114,13 @@ pub fn load_catalog<B: StorageBackend>(backend: &B) -> Result<Catalog> {
             catalog
                 .replica_sets
                 .insert(replica_set.bucket_id(), replica_set);
+        } else if let Some(rest) = suffix.strip_prefix(BACKEND) {
+            let backend_id = single_id(rest)?;
+            let descriptor = codec::decode_backend(&value)?;
+            if descriptor.backend_id().get() != backend_id {
+                return Err(invalid_metadata("backend key and value disagree"));
+            }
+            catalog.backends.insert(descriptor.backend_id(), descriptor);
         } else if let Some(rest) = suffix.strip_prefix(SCHEMA) {
             let (schema_id, version) = pair_id(rest)?;
             let schema = codec::decode_schema(&value)?;
@@ -236,6 +245,12 @@ fn encode_snapshot(snapshot: &CatalogSnapshot) -> Result<BTreeMap<Vec<u8>, Vec<u
         entries.insert(
             key(REPLICA_SET, &[replica_set.bucket_id().get()]),
             codec::encode_replica_set(replica_set),
+        );
+    }
+    for descriptor in snapshot.backends.values() {
+        entries.insert(
+            key(BACKEND, &[descriptor.backend_id().get()]),
+            codec::encode_backend(descriptor),
         );
     }
     for schema in snapshot.schemas.schemas.values() {

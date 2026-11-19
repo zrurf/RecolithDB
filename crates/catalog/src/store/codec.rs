@@ -9,6 +9,7 @@ use recolith_model::{
 };
 use recolith_schema::{EnumSchema, Field, RecordSchema, Type};
 
+use crate::backend::BackendDescriptor;
 use crate::error::{CatalogError, Result};
 use crate::placement::{BucketPlacement, ReplicaMember, ReplicaRole, ReplicaSet};
 
@@ -552,4 +553,22 @@ pub(super) fn decode_replica_set(value: &[u8]) -> Result<ReplicaSet> {
     reader.finish()?;
 
     Ok(ReplicaSet::new(bucket_id, affinity_group, members))
+}
+
+pub(super) fn encode_backend(descriptor: &BackendDescriptor) -> Vec<u8> {
+    let mut output = start();
+    put_u64(&mut output, descriptor.backend_id().get());
+    put_string(&mut output, descriptor.name());
+    put_string(&mut output, descriptor.address());
+    output
+}
+
+pub(super) fn decode_backend(value: &[u8]) -> Result<BackendDescriptor> {
+    let mut reader = Reader::start(value)?;
+    let backend_id = BackendId::new(reader.u64()?);
+    let name = reader.string()?;
+    let address = reader.string()?;
+    reader.finish()?;
+
+    Ok(BackendDescriptor::new(backend_id, name, address))
 }
