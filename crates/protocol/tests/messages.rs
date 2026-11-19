@@ -11,8 +11,9 @@ use recolith_protocol::messages::{
     FieldValue, FragmentDefinition, FragmentMetadata, FragmentPayload, HelloRequest,
     IndexDefinition, IndexKind, KeyFieldDefinition, KeyFieldMetadata, KeyFieldType,
     KeyspaceDefinition, NamedParameter, PlacementDefinition, QueryRequest, QueryStreamRequest,
-    ReplicaMemberDefinition, ReplicaRole, ReplicaSetDefinition, RequestMeta, SchemaDefinition,
-    SchemaField, SchemaList, SchemaMigration, SchemaScalarType, SchemaType, SetBucketSchema, Value,
+    ReplicaMemberDefinition, ReplicaRole, ReplicaSetDefinition, ReplicationEntry,
+    ReplicationFetchRequest, ReplicationFetchResponse, RequestMeta, SchemaDefinition, SchemaField,
+    SchemaList, SchemaMigration, SchemaScalarType, SchemaType, SetBucketSchema, Value,
     WorkflowDefinition, WorkflowExecutionMode, WorkflowListRequest, WorkflowPutDocument,
     WorkflowResolveAction, WorkflowResolveRequest, WorkflowStartRequest, WorkflowStartResponse,
     WorkflowState, WorkflowStatusResponse, WorkflowStep, catalog_alter_request,
@@ -569,5 +570,43 @@ fn roundtrips_cluster_messages() {
     };
     let encoded = response.encode_to_vec();
     let decoded = ClusterResponse::decode(encoded.as_slice()).expect("decode response");
+    assert_eq!(decoded, response);
+}
+
+#[test]
+fn roundtrips_replication_fetch_messages() {
+    let request = ReplicationFetchRequest {
+        meta: None,
+        since_commit_ts: 4,
+        since_sequence: 1,
+        limit: 500,
+    };
+    let encoded = request.encode_to_vec();
+    let decoded = ReplicationFetchRequest::decode(encoded.as_slice()).expect("decode request");
+    assert_eq!(decoded, request);
+
+    let response = ReplicationFetchResponse {
+        leader_generation: 9,
+        entries: vec![ReplicationEntry {
+            commit_ts: 5,
+            sequence: 2,
+            bucket_id: 1,
+            partition: 0,
+            fragment_id: 1,
+            document_key: b"player".to_vec(),
+            subkey: Vec::new(),
+            deleted: false,
+            schema_id: 1,
+            schema_version: 1,
+            payload: b"payload".to_vec(),
+            ttl_seconds: 0,
+            collection_id: 1,
+            catalog: false,
+        }],
+        latest_commit_ts: 5,
+        latest_sequence: 2,
+    };
+    let encoded = response.encode_to_vec();
+    let decoded = ReplicationFetchResponse::decode(encoded.as_slice()).expect("decode response");
     assert_eq!(decoded, response);
 }

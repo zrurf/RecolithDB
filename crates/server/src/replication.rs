@@ -67,10 +67,14 @@ pub async fn run_replication_follower<B: StorageBackend>(
         };
         match client.replication_fetch(&request).await {
             Ok(response) => {
+                metrics.replication_leader_position(response.latest_commit_ts);
                 if !response.entries.is_empty() {
                     match store.replicate_apply(&response.entries) {
                         Ok(stats) => {
                             metrics.replication_applied(stats.puts + stats.deletes);
+                            if let Some(entry) = response.entries.last() {
+                                metrics.replication_applied_position(entry.commit_ts);
+                            }
                             tracing::debug!(
                                 puts = stats.puts,
                                 deletes = stats.deletes,

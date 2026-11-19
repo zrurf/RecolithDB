@@ -2128,6 +2128,32 @@ impl<B: StorageBackend> DocumentStore<B> {
         Ok(results)
     }
 
+    /// Returns the newest replication log position.
+    ///
+    /// `(0, 0)` when the log is empty. Compacted logs report their retained
+    /// head, not the original start.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DocumentError`] for backend failures.
+    pub fn replication_head(&self) -> Result<(u64, u16), DocumentError> {
+        let _gate = self.read_guard()?;
+        let storage = self.backend.snapshot()?;
+        let end = KeyRange::prefix(REPLICATION_LOG_PREFIX).end_bound().clone();
+        let entries = storage.scan(
+            &KeyRange::new(Bound::Included(REPLICATION_LOG_PREFIX.to_vec()), end),
+            ScanOptions {
+                limit: Some(1),
+                reverse: true,
+            },
+        )?;
+        let Some((key, _)) = entries.last() else {
+            return Ok((0, 0));
+        };
+
+        Ok(replication_log_position(key))
+    }
+
     /// Reads replication log entries strictly after the given cursor.
     ///
     /// The cursor is the `(commit timestamp, sequence)` pair of the last
@@ -3160,6 +3186,16 @@ fn capture_replication_catalog(
     transaction.commit()?;
 
     Ok(())
+}
+
+/// Decodes a replication log key back into its `(commit timestamp, sequence)`
+/// position.
+fn replication_log_position(key: &[u8]) -> (u64, u16) {
+    let suffix = &key[REPLICATION_LOG_PREFIX.len()..];
+    (
+        u64::from_be_bytes(suffix[..8].try_into().expect("eight bytes")),
+        u16::from_be_bytes(suffix[8..10].try_into().expect("two bytes")),
+    )
 }
 
 fn current_micros() -> u64 {

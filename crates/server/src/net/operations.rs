@@ -493,9 +493,12 @@ pub(crate) fn replication_fetch<B: StorageBackend>(
             request.limit as usize,
         )
         .map_err(map_document)?;
+    let (latest_commit_ts, latest_sequence) = store.replication_head().map_err(map_document)?;
     let response = ReplicationFetchResponse {
         leader_generation: store.catalog_generation().get(),
         entries,
+        latest_commit_ts,
+        latest_sequence: u32::from(latest_sequence),
     };
 
     Ok(OperationResponse {

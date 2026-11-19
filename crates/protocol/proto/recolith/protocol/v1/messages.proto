@@ -544,6 +544,8 @@ message ReplicationFetchRequest {
 message ReplicationFetchResponse {
   uint64 leader_generation = 1;
   repeated ReplicationEntry entries = 2;
+  uint64 latest_commit_ts = 3;
+  uint32 latest_sequence = 4;
 }
 
 message ReplicationReportRequest {

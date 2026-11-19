@@ -3,7 +3,8 @@ use std::sync::Arc;
 use recolith_backend_memory::MemoryBackend;
 use recolith_catalog::Catalog;
 use recolith_common::{
-    BucketId, CollectionId, FieldId, FragmentId, KeyspaceId, PartitionId, SchemaId, SchemaVersion,
+    BackendId, BucketId, CollectionId, FieldId, FragmentId, KeyspaceId, PartitionId, SchemaId,
+    SchemaVersion,
 };
 use recolith_model::{
     Bucket, BucketPolicy, Collection, DocumentKeySchema, Fragment, FragmentCardinality, KeyField,
@@ -430,4 +431,127 @@ fn catalog_changes_replicate_to_the_follower() {
         .replicate_apply(std::slice::from_ref(catalog_entry))
         .expect("re-apply");
     assert_eq!(stats.skips, 1);
+}
+
+#[test]
+fn replication_head_tracks_the_newest_position() {
+    let store = DocumentStore::new(Arc::new(catalog()), Arc::new(MemoryBackend::new()));
+    assert_eq!(store.replication_head().expect("empty head"), (0, 0));
+
+    write_document(&store, 1, "alex");
+    let entries = store.replication_entries(0, 0, 100).expect("entries");
+    let last = entries.last().expect("entries");
+    assert_eq!(
+        store.replication_head().expect("head"),
+        (last.commit_ts, last.sequence as u16)
+    );
+
+    // Catalog changes append catalog entries that move the head too.
+    let changes = recolith_catalog::CatalogChanges {
+        indexes: vec![(
+            BucketId::new(1),
+            recolith_model::IndexDefinition::new(
+                recolith_common::IndexId::new(9),
+                "by-level",
+                recolith_model::IndexKind::Equality,
+                vec![FieldId::new(2)],
+            ),
+        )],
+        ..Default::default()
+    };
+    store.apply_catalog(&changes, None).expect("apply");
+    let head = store.replication_head().expect("head after catalog change");
+    assert!(head.0 > last.commit_ts);
+}
+
+#[test]
+fn promoted_follower_serves_replicated_data() {
+    use recolith_catalog::{
+        BackendDescriptor, CatalogAlter, ReplicaMember, ReplicaRole, ReplicaSet,
+    };
+
+    let leader = DocumentStore::new(Arc::new(catalog()), Arc::new(MemoryBackend::new()));
+    let follower_catalog = catalog();
+    follower_catalog
+        .register_backend(BackendDescriptor::new(
+            BackendId::new(1),
+            "node-a",
+            "10.0.0.1:7420",
+        ))
+        .expect("backend a");
+    follower_catalog
+        .register_backend(BackendDescriptor::new(
+            BackendId::new(2),
+            "node-b",
+            "10.0.0.2:7420",
+        ))
+        .expect("backend b");
+    follower_catalog
+        .set_replicas(ReplicaSet::new(
+            BucketId::new(1),
+            "us-east",
+            vec![
+                ReplicaMember::new(BackendId::new(1), ReplicaRole::Leader),
+                ReplicaMember::new(BackendId::new(2), ReplicaRole::Follower),
+            ],
+        ))
+        .expect("replica set");
+    let follower = DocumentStore::new(Arc::new(follower_catalog), Arc::new(MemoryBackend::new()))
+        .with_local_backend_id(BackendId::new(2));
+
+    // The follower is a plain reader until failover promotes it.
+    write_document(&leader, 1, "alex");
+    let entries = leader.replication_entries(0, 0, 100).expect("entries");
+    follower.replicate_apply(&entries).expect("apply");
+
+    // Failover: promote the follower and re-register the backend on it.
+    follower
+        .alter_catalog(
+            CatalogAlter::ReplicaLeader {
+                bucket: BucketId::new(1),
+                backend: BackendId::new(2),
+            },
+            None,
+            None,
+        )
+        .expect("rotate");
+
+    // The promoted follower keeps the replicated data and accepts writes.
+    let record = follower
+        .bucket_get(
+            BucketId::new(1),
+            PartitionId::new(0),
+            FragmentId::new(1),
+            &document_key(1),
+            b"",
+        )
+        .expect("promoted read")
+        .expect("replicated record");
+    assert_eq!(
+        record.data().get(FieldId::new(1)),
+        Some(&Value::String("alex".to_owned()))
+    );
+    let mut data = recolith_storage::RecordData::new();
+    data.insert(FieldId::new(1), Value::String("post-failover".to_owned()));
+    data.insert(FieldId::new(2), Value::U32(5));
+    follower
+        .write(
+            &DocumentWrite::new(CollectionId::new(1), document_key(5), PartitionId::new(0))
+                .with_fragment(FragmentWriteRequest::new(
+                    FragmentId::new(1),
+                    Vec::new(),
+                    data,
+                )),
+        )
+        .expect("promoted write");
+
+    // The promoted follower's log captures the post-failover write.
+    let head = follower.replication_head().expect("head");
+    assert!(head.0 > 0);
+    let entries = follower.replication_entries(0, 0, 100).expect("entries");
+    assert!(
+        entries
+            .iter()
+            .any(|entry| entry.document_key == document_key(5))
+    );
 }

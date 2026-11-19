@@ -86,6 +86,10 @@ pub struct MetricsSnapshot {
     pub replication_applied: u64,
     /// Replication poll or apply failures.
     pub replication_errors: u64,
+    /// Newest replication position observed on the leader.
+    pub replication_leader_commit_ts: u64,
+    /// This follower's applied replication position.
+    pub replication_applied_commit_ts: u64,
     /// PING latency.
     pub ping_latency: LatencySnapshot,
     /// DOC_GET latency.
@@ -224,6 +228,8 @@ pub struct ServerMetrics {
     auto_backup_errors: AtomicU64,
     replication_applied: AtomicU64,
     replication_errors: AtomicU64,
+    replication_leader_commit_ts: AtomicU64,
+    replication_applied_commit_ts: AtomicU64,
     latency: OperationLatency,
 }
 
@@ -329,6 +335,18 @@ impl ServerMetrics {
         self.replication_errors.fetch_add(1, Ordering::Relaxed);
     }
 
+    /// Records the newest replication position observed on the leader.
+    pub fn replication_leader_position(&self, commit_ts: u64) {
+        self.replication_leader_commit_ts
+            .store(commit_ts, Ordering::Relaxed);
+    }
+
+    /// Records this follower's applied replication position.
+    pub fn replication_applied_position(&self, commit_ts: u64) {
+        self.replication_applied_commit_ts
+            .store(commit_ts, Ordering::Relaxed);
+    }
+
     /// Records an error response.
     pub fn error(&self) {
         self.errors.fetch_add(1, Ordering::Relaxed);
@@ -398,6 +416,10 @@ impl ServerMetrics {
             auto_backup_errors: self.auto_backup_errors.load(Ordering::Relaxed),
             replication_applied: self.replication_applied.load(Ordering::Relaxed),
             replication_errors: self.replication_errors.load(Ordering::Relaxed),
+            replication_leader_commit_ts: self.replication_leader_commit_ts.load(Ordering::Relaxed),
+            replication_applied_commit_ts: self
+                .replication_applied_commit_ts
+                .load(Ordering::Relaxed),
             ping_latency: self.latency.ping.snapshot(),
             document_read_latency: self.latency.document_read.snapshot(),
             document_write_latency: self.latency.document_write.snapshot(),
