@@ -270,3 +270,96 @@ async fn cluster_view_reports_the_replica_bucket() {
 
     client.close().await.expect("close");
 }
+
+#[tokio::test]
+async fn follower_catches_up_under_load() {
+    let listener_a = TcpListener::bind("127.0.0.1:0").await.expect("bind a");
+    let listener_b = TcpListener::bind("127.0.0.1:0").await.expect("bind b");
+    let address_a = listener_a.local_addr().expect("address a").to_string();
+    let address_b = listener_b.local_addr().expect("address b").to_string();
+
+    let leader = Arc::new(
+        DocumentStore::new(
+            Arc::new(catalog(&address_a)),
+            Arc::new(MemoryBackend::new()),
+        )
+        .with_local_backend_id(BackendId::new(1)),
+    );
+    let follower = Arc::new(
+        DocumentStore::new(
+            Arc::new(catalog(&address_a)),
+            Arc::new(MemoryBackend::new()),
+        )
+        .with_local_backend_id(BackendId::new(2)),
+    );
+    tokio::spawn(serve(
+        listener_a,
+        ServerConfig::new(address_a.parse().expect("addr a")),
+        Arc::clone(&leader),
+    ));
+    tokio::spawn(serve(
+        listener_b,
+        ServerConfig::new(address_b.parse().expect("addr b")),
+        Arc::clone(&follower),
+    ));
+    tokio::spawn(run_replication_follower(
+        Arc::clone(&follower),
+        address_a.clone(),
+        None,
+        20,
+        Arc::new(ServerMetrics::new()),
+    ));
+
+    let mut leader_client = Client::connect(ClientConfig::new(address_a.clone()))
+        .await
+        .expect("leader client");
+    for player in 1..=200_u64 {
+        leader_client
+            .document_put(&profile_put(player))
+            .await
+            .expect("leader put");
+    }
+
+    // The follower catches up to the leader's head position.
+    let mut caught_up = false;
+    let mut head = (0_u64, 0_u16);
+    for _ in 0..200 {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        head = leader.replication_head().expect("head");
+        let cursor = follower.replication_cursor().expect("cursor");
+        if cursor == head {
+            caught_up = true;
+            break;
+        }
+    }
+    assert!(caught_up, "follower never caught up to the leader head");
+
+    // Spot-check replicated documents across the range.
+    let mut follower_client = Client::connect(ClientConfig::new(address_b.clone()))
+        .await
+        .expect("follower client");
+    for player in [1_u64, 100, 200] {
+        let document = follower_client
+            .document_get(&recolith_protocol::messages::DocumentGetRequest {
+                meta: None,
+                collection_id: 1,
+                partition: 0,
+                document_key: document_key(player),
+                fragments: vec![1],
+                projection: Vec::new(),
+            })
+            .await
+            .expect("follower read");
+        assert_eq!(document.fragments.len(), 1);
+        assert_eq!(
+            document.fragments[0].fields[0]
+                .value
+                .as_ref()
+                .and_then(|value| value.kind.clone()),
+            Some(value::Kind::StringValue("alex".to_owned())),
+        );
+    }
+    let _ = follower_client.close().await;
+    leader_client.close().await.expect("close");
+    let _ = head;
+}
