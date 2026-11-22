@@ -5,7 +5,8 @@ use recolith_backend_memory::MemoryBackend;
 use recolith_catalog::{BackendDescriptor, Catalog, ReplicaMember, ReplicaRole, ReplicaSet};
 use recolith_client::{Client, ClientConfig};
 use recolith_common::{
-    BackendId, BucketId, CollectionId, FieldId, FragmentId, KeyspaceId, SchemaId, SchemaVersion,
+    BackendId, BucketId, CollectionId, FieldId, FragmentId, KeyspaceId, PartitionId, SchemaId,
+    SchemaVersion,
 };
 use recolith_model::{
     Bucket, BucketPolicy, Collection, DocumentKeySchema, Fragment, FragmentCardinality, KeyField,
@@ -17,7 +18,8 @@ use recolith_protocol::messages::{
 };
 use recolith_schema::{Field, RecordSchema, Type};
 use recolith_server::{
-    DocumentStore, ServerConfig, ServerMetrics, run_replication_follower, serve,
+    DocumentStore, ServerConfig, ServerMetrics, run_lease_heartbeat, run_lease_monitor,
+    run_replication_follower, serve,
 };
 use tokio::net::TcpListener;
 
@@ -156,7 +158,7 @@ async fn follower_replicates_leader_data() {
     ));
     tokio::spawn(run_replication_follower(
         Arc::clone(&follower),
-        address_a.clone(),
+        vec![address_a.clone()],
         None,
         50,
         Arc::new(ServerMetrics::new()),
@@ -304,7 +306,7 @@ async fn follower_catches_up_under_load() {
     ));
     tokio::spawn(run_replication_follower(
         Arc::clone(&follower),
-        address_a.clone(),
+        vec![address_a.clone()],
         None,
         20,
         Arc::new(ServerMetrics::new()),
@@ -477,7 +479,7 @@ async fn catalog_snapshot_replicates_to_follower() {
     ));
     tokio::spawn(run_replication_follower(
         Arc::clone(&follower),
-        address_a.clone(),
+        vec![address_a.clone()],
         None,
         50,
         Arc::new(ServerMetrics::new()),
@@ -524,4 +526,309 @@ async fn catalog_snapshot_replicates_to_follower() {
     assert!(replicated, "catalog snapshot never replicated to follower");
 
     leader_client.close().await.expect("close");
+}
+
+#[tokio::test]
+async fn seed_responses_carry_the_catalog_snapshot() {
+    let listener_a = TcpListener::bind("127.0.0.1:0").await.expect("bind a");
+    let address_a = listener_a.local_addr().expect("address a").to_string();
+
+    let leader = Arc::new(
+        DocumentStore::new(
+            Arc::new(catalog(&address_a)),
+            Arc::new(MemoryBackend::new()),
+        )
+        .with_local_backend_id(BackendId::new(1)),
+    );
+    tokio::spawn(serve(
+        listener_a,
+        ServerConfig::new(address_a.parse().expect("addr a")),
+        Arc::clone(&leader),
+    ));
+
+    let mut client = Client::connect(ClientConfig::new(address_a.clone()))
+        .await
+        .expect("connect");
+    let response = client
+        .replication_fetch(&recolith_protocol::messages::ReplicationFetchRequest {
+            meta: None,
+            since_commit_ts: 0,
+            since_sequence: 0,
+            limit: 100,
+            seed: true,
+            seed_after: Vec::new(),
+        })
+        .await
+        .expect("seed fetch");
+    assert!(
+        response.entries.iter().any(|entry| entry.catalog),
+        "first seed page must carry the catalog snapshot"
+    );
+    client.close().await.expect("close");
+}
+
+/// Polls until the record is visible on the store, failing after 10 seconds.
+async fn wait_for_document(store: &DocumentStore<MemoryBackend>, player: u64) {
+    for _ in 0..200 {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        if store
+            .bucket_get(
+                BucketId::new(1),
+                PartitionId::new(0),
+                FragmentId::new(1),
+                &document_key(player),
+                b"",
+            )
+            .expect("read")
+            .is_some()
+        {
+            return;
+        }
+    }
+    panic!("document {player} never became visible");
+}
+
+#[tokio::test]
+async fn follower_converges_to_promoted_leader_after_failover() {
+    let listener_a = TcpListener::bind("127.0.0.1:0").await.expect("bind a");
+    let listener_b = TcpListener::bind("127.0.0.1:0").await.expect("bind b");
+    let listener_c = TcpListener::bind("127.0.0.1:0").await.expect("bind c");
+    let address_a = listener_a.local_addr().expect("address a").to_string();
+    let address_b = listener_b.local_addr().expect("address b").to_string();
+    let address_c = listener_c.local_addr().expect("address c").to_string();
+
+    // Three-member replica set where every node knows every advertised
+    // address.
+    let build_catalog = || {
+        let catalog = Catalog::new();
+        catalog
+            .create_keyspace(Keyspace::new(KeyspaceId::new(1), "game"))
+            .expect("keyspace");
+        catalog
+            .register_schema(RecordSchema::new(
+                SchemaId::new(1),
+                SchemaVersion::new(1),
+                "profile",
+                vec![
+                    Field::new(FieldId::new(1), "name", Type::String, false),
+                    Field::new(FieldId::new(2), "level", Type::U32, false),
+                ],
+            ))
+            .expect("schema");
+        for (id, name, address) in [
+            (1_u64, "node-a", &address_a),
+            (2_u64, "node-b", &address_b),
+            (3_u64, "node-c", &address_c),
+        ] {
+            catalog
+                .register_backend(BackendDescriptor::new(
+                    BackendId::new(id),
+                    name,
+                    address.clone(),
+                ))
+                .expect("backend");
+        }
+        catalog
+            .create_bucket(
+                KeyspaceId::new(1),
+                Bucket::new(
+                    BucketId::new(1),
+                    "player_profile",
+                    8,
+                    BucketPolicy::Managed,
+                    SchemaId::new(1),
+                    SchemaVersion::new(1),
+                ),
+            )
+            .expect("bucket");
+        catalog
+            .create_collection(Collection::new(
+                CollectionId::new(1),
+                KeyspaceId::new(1),
+                "player",
+                "player",
+                DocumentKeySchema::new(vec![KeyField::new("player_id", KeyType::U64)]),
+                vec![Fragment::new(
+                    FragmentId::new(1),
+                    "profile",
+                    BucketId::new(1),
+                    FragmentCardinality::One,
+                )],
+            ))
+            .expect("collection");
+        catalog
+            .set_replicas(ReplicaSet::new(
+                BucketId::new(1),
+                "us-east",
+                vec![
+                    ReplicaMember::new(BackendId::new(1), ReplicaRole::Leader),
+                    ReplicaMember::new(BackendId::new(2), ReplicaRole::Follower),
+                    ReplicaMember::new(BackendId::new(3), ReplicaRole::Follower),
+                ],
+            ))
+            .expect("replica set");
+        catalog
+    };
+
+    let leader_store = Arc::new(
+        DocumentStore::new(Arc::new(build_catalog()), Arc::new(MemoryBackend::new()))
+            .with_local_backend_id(BackendId::new(1)),
+    );
+    let node_b = Arc::new(
+        DocumentStore::new(Arc::new(build_catalog()), Arc::new(MemoryBackend::new()))
+            .with_local_backend_id(BackendId::new(2)),
+    );
+    let node_c = Arc::new(
+        DocumentStore::new(Arc::new(build_catalog()), Arc::new(MemoryBackend::new()))
+            .with_local_backend_id(BackendId::new(3)),
+    );
+
+    // Node A: lease heartbeat only.
+    let serve_a = tokio::spawn(serve(
+        listener_a,
+        ServerConfig::new(address_a.parse().expect("addr a")),
+        Arc::clone(&leader_store),
+    ));
+    let heartbeat = tokio::spawn(run_lease_heartbeat(
+        Arc::clone(&leader_store),
+        1,
+        2,
+        Arc::new(ServerMetrics::new()),
+    ));
+    // Node B: follower worker and an auto-promoting lease monitor; the write
+    // proxy still points at node A, which is stale after promotion on
+    // purpose so the test proves dynamic resolution takes over.
+    let mut config_b = ServerConfig::new(address_b.parse().expect("addr b"));
+    config_b.leader_proxy = Some(address_a.clone());
+    let serve_b = tokio::spawn(serve(listener_b, config_b, Arc::clone(&node_b)));
+    tokio::spawn(run_replication_follower(
+        Arc::clone(&node_b),
+        vec![address_a.clone()],
+        None,
+        30,
+        Arc::new(ServerMetrics::new()),
+    ));
+    tokio::spawn(run_lease_monitor(
+        Arc::clone(&node_b),
+        1,
+        true,
+        Arc::new(ServerMetrics::new()),
+    ));
+    // Node C: the worker knows both seeds so it can converge on the
+    // promoted leader once node A is gone.
+    let mut config_c = ServerConfig::new(address_c.parse().expect("addr c"));
+    config_c.leader_proxy = Some(address_a.clone());
+    let serve_c = tokio::spawn(serve(listener_c, config_c, Arc::clone(&node_c)));
+    tokio::spawn(run_replication_follower(
+        Arc::clone(&node_c),
+        vec![address_a.clone(), address_b.clone()],
+        None,
+        30,
+        Arc::new(ServerMetrics::new()),
+    ));
+
+    // Write initial documents through the leader and wait for both
+    // followers to catch up before the failure.
+    let mut leader_client = Client::connect(ClientConfig::new(address_a.clone()))
+        .await
+        .expect("leader client");
+    for player in 1..=5_u64 {
+        leader_client
+            .document_put(&profile_put(player))
+            .await
+            .expect("leader put");
+    }
+    wait_for_document(&node_b, 5).await;
+    wait_for_document(&node_c, 5).await;
+
+    // Node A fails: listener and lease heartbeat stop.
+    serve_a.abort();
+    heartbeat.abort();
+    let _ = leader_client.close().await;
+
+    // The lease expires and node B auto-promotes.
+    let mut promoted = false;
+    for _ in 0..200 {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let leads = node_b
+            .catalog_snapshot()
+            .expect("snapshot b")
+            .replica_sets
+            .get(&BucketId::new(1))
+            .map(|set| set.leader() == BackendId::new(2))
+            .unwrap_or(false);
+        if leads {
+            promoted = true;
+            break;
+        }
+    }
+    assert!(promoted, "node B never auto-promoted");
+
+    // Node B serves writes as the new leader.
+    let mut client_b = Client::connect(ClientConfig::new(address_b.clone()))
+        .await
+        .expect("client b");
+    for player in 6..=8_u64 {
+        client_b
+            .document_put(&profile_put(player))
+            .await
+            .expect("write on promoted leader");
+    }
+
+    // Node C converges on node B: catalog guidance, pre-failover data, and
+    // post-promotion writes all become visible.
+    let mut converged = false;
+    for _ in 0..200 {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let leads = node_c
+            .catalog_snapshot()
+            .expect("snapshot c")
+            .replica_sets
+            .get(&BucketId::new(1))
+            .map(|set| set.leader() == BackendId::new(2))
+            .unwrap_or(false);
+        let has_post = node_c
+            .bucket_get(
+                BucketId::new(1),
+                PartitionId::new(0),
+                FragmentId::new(1),
+                &document_key(8),
+                b"",
+            )
+            .expect("read c")
+            .is_some();
+        if leads && has_post {
+            converged = true;
+            break;
+        }
+    }
+    assert!(converged, "node C never converged on the promoted leader");
+
+    // A write through node C forwards to the promoted leader.
+    let mut client_c = Client::connect(ClientConfig::new(address_c.clone()))
+        .await
+        .expect("client c");
+    client_c
+        .document_put(&profile_put(9))
+        .await
+        .expect("write through node C");
+    let stored = node_b
+        .bucket_get(
+            BucketId::new(1),
+            PartitionId::new(0),
+            FragmentId::new(1),
+            &document_key(9),
+            b"",
+        )
+        .expect("read b")
+        .expect("document forwarded to node B");
+    assert_eq!(
+        stored.data().get(FieldId::new(1)),
+        Some(&recolith_storage::Value::String("alex".to_owned()))
+    );
+
+    client_b.close().await.expect("close b");
+    client_c.close().await.expect("close c");
+    serve_b.abort();
+    serve_c.abort();
 }

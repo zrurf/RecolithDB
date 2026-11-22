@@ -229,6 +229,11 @@ pub struct ReplicationSettings {
     /// the process is not a replication follower.
     #[serde(default)]
     pub leader: Option<String>,
+    /// Additional seed endpoints tried when the resolved leader address is
+    /// unreachable, e.g. peer addresses so a follower can converge on a
+    /// promoted leader after failover.
+    #[serde(default)]
+    pub seeds: Vec<String>,
     /// Poll interval in milliseconds.
     #[serde(default = "default_replication_poll_ms")]
     pub poll_interval_ms: u64,
@@ -264,6 +269,7 @@ impl Default for ReplicationSettings {
     fn default() -> Self {
         Self {
             leader: None,
+            seeds: Vec::new(),
             poll_interval_ms: default_replication_poll_ms(),
             max_log_entries: default_max_log_entries(),
             lease_interval_secs: default_lease_interval_secs(),

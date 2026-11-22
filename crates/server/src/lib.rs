@@ -25,7 +25,8 @@ pub use config::{
 };
 pub use document::{
     BucketRecordData, CounterChange, DocumentError, DocumentStore, DocumentWrite,
-    FragmentWriteRequest, Idempotency, ReconcileStats, ReplicationApplyStats, TtlSweep,
+    FragmentWriteRequest, Idempotency, LeaderResolution, ReconcileStats, ReplicationApplyStats,
+    TtlSweep,
 };
 pub use lease::{run_lease_heartbeat, run_lease_monitor};
 pub use metrics::{MetricsSnapshot, ServerMetrics};

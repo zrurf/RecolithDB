@@ -170,17 +170,26 @@ async fn run_backend<B: StorageBackend>(
         config.replication.auto_promote,
         Arc::clone(&metrics),
     ));
-    let mut replication_follower = None;
+    let mut replication_seeds = Vec::new();
     if let Some(leader) = &config.replication.leader {
+        replication_seeds.push(leader.clone());
+    }
+    for seed in &config.replication.seeds {
+        if !replication_seeds.contains(seed) {
+            replication_seeds.push(seed.clone());
+        }
+    }
+    let mut replication_follower = None;
+    if !replication_seeds.is_empty() {
         replication_follower = Some(tokio::spawn(run_replication_follower(
             Arc::clone(&store),
-            leader.clone(),
+            replication_seeds.clone(),
             server_config.auth_token.clone(),
             config.replication.poll_interval_ms,
             Arc::clone(&metrics),
         )));
         tracing::info!(
-            %leader,
+            seeds = ?replication_seeds,
             poll_interval_ms = config.replication.poll_interval_ms,
             "replication follower running"
         );

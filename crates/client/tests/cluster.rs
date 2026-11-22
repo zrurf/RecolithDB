@@ -245,7 +245,7 @@ async fn routes_operations_to_the_serving_backend() {
     ));
     tokio::spawn(recolith_server::run_replication_follower(
         Arc::clone(&follower_store),
-        address_a.clone(),
+        vec![address_a.clone()],
         None,
         50,
         Arc::new(recolith_server::ServerMetrics::new()),

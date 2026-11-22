@@ -522,6 +522,9 @@ message ReplicationEntry {
   uint64 ttl_seconds = 12;
   uint64 collection_id = 13;
   bool catalog = 14;
+  // Leader lease heartbeat: payload is the 16 byte lease record
+  // (backend_id and expiry unix micros, both big endian).
+  bool lease = 15;
 }
 
 message CatalogSnapshotData {

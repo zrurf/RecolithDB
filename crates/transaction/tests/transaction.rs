@@ -367,6 +367,35 @@ mod batched_clock {
     }
 
     #[test]
+    fn observe_keeps_reservations_above_applied_heads() {
+        let backend = MemoryBackend::new();
+        let clock = BatchedCommitClock::new(DEFAULT_CLOCK_KEY, 4);
+        assert_eq!(clock.reserve(&backend).expect("first"), CommitTs::new(1));
+
+        // A replication source reports a head above the local position; the
+        // next reservation skips past it.
+        assert!(clock.observe(&backend, 100).expect("observe"));
+        assert_eq!(
+            clock.reserve(&backend).expect("after observe"),
+            CommitTs::new(101)
+        );
+
+        // Observing an older head does not move the clock.
+        assert!(!clock.observe(&backend, 50).expect("stale observe"));
+        assert_eq!(
+            clock.reserve(&backend).expect("still above"),
+            CommitTs::new(102)
+        );
+
+        // A reloaded clock continues above the observed head.
+        let reloaded = BatchedCommitClock::new(DEFAULT_CLOCK_KEY, 4);
+        assert_eq!(
+            reloaded.reserve(&backend).expect("reloaded"),
+            CommitTs::new(105)
+        );
+    }
+
+    #[test]
     fn exhausts_and_reserves_another_range() {
         let backend = MemoryBackend::new();
         let clock = BatchedCommitClock::new(DEFAULT_CLOCK_KEY, 2);

@@ -15,7 +15,9 @@ use recolith_schema::{Field, RecordSchema, Type};
 use recolith_storage::{Value, encode_document_key};
 use std::ops::Bound;
 
-use recolith_server::{DocumentError, DocumentStore, DocumentWrite, FragmentWriteRequest};
+use recolith_server::{
+    DocumentError, DocumentStore, DocumentWrite, FragmentWriteRequest, LeaderResolution,
+};
 
 fn catalog() -> Catalog {
     let catalog = Catalog::new();
@@ -969,6 +971,7 @@ fn replicate_apply_skips_unknown_bucket_entries() {
         ttl_seconds: 0,
         collection_id: 1,
         catalog: false,
+        lease: false,
     }];
 
     let follower = DocumentStore::new(Arc::new(catalog()), Arc::new(MemoryBackend::new()));
@@ -1029,4 +1032,191 @@ fn compaction_point_survives_leader_restart() {
         restarted.replication_entries(0, 0, 100),
         Err(DocumentError::ReplicationMissedData { .. })
     ));
+}
+
+#[test]
+fn replicate_apply_advances_the_commit_clock() {
+    let backend = Arc::new(MemoryBackend::new());
+    let leader = DocumentStore::new(Arc::new(catalog()), Arc::new(MemoryBackend::new()))
+        .with_local_backend_id(BackendId::new(1));
+    write_document(&leader, 1, "alex");
+    write_document(&leader, 2, "bob");
+
+    let entries = leader.replication_entries(0, 0, 100).expect("entries");
+    let follower = DocumentStore::new(Arc::new(catalog()), backend.clone())
+        .with_local_backend_id(BackendId::new(2));
+    follower.replicate_apply(&entries).expect("apply");
+
+    // The persisted clock record sits at or above the applied head so a
+    // promoted follower allocates commit timestamps no other node has used.
+    let head = entries.last().expect("entry").commit_ts;
+    let storage = backend.snapshot().expect("snapshot");
+    let record = storage
+        .get(recolith_transaction::DEFAULT_CLOCK_KEY)
+        .expect("clock read")
+        .expect("clock record exists");
+    let high_water = u64::from_be_bytes(record[..8].try_into().expect("eight bytes"));
+    assert!(
+        high_water >= head,
+        "clock high-water {high_water} is below the applied head {head}"
+    );
+}
+
+#[test]
+fn resolve_leader_reports_catalog_guidance() {
+    use recolith_catalog::{BackendDescriptor, ReplicaMember, ReplicaRole, ReplicaSet};
+
+    let build = |leader_addr: &str, follower_addr: &str| {
+        let catalog = catalog();
+        catalog
+            .register_backend(BackendDescriptor::new(
+                BackendId::new(1),
+                "node-a",
+                leader_addr,
+            ))
+            .expect("backend a");
+        catalog
+            .register_backend(BackendDescriptor::new(
+                BackendId::new(2),
+                "node-b",
+                follower_addr,
+            ))
+            .expect("backend b");
+        catalog
+            .set_replicas(ReplicaSet::new(
+                BucketId::new(1),
+                "us-east",
+                vec![
+                    ReplicaMember::new(BackendId::new(1), ReplicaRole::Leader),
+                    ReplicaMember::new(BackendId::new(2), ReplicaRole::Follower),
+                ],
+            ))
+            .expect("replica set");
+        catalog
+    };
+
+    // No replica sets: no guidance.
+    let standalone = DocumentStore::new(Arc::new(catalog()), Arc::new(MemoryBackend::new()));
+    assert_eq!(
+        standalone.resolve_leader().expect("resolve"),
+        LeaderResolution::Unknown
+    );
+
+    // A follower resolves the leader's advertised address.
+    let follower = DocumentStore::new(
+        Arc::new(build("10.0.0.1:7420", "10.0.0.2:7420")),
+        Arc::new(MemoryBackend::new()),
+    )
+    .with_local_backend_id(BackendId::new(2));
+    assert_eq!(
+        follower.resolve_leader().expect("resolve"),
+        LeaderResolution::Remote {
+            backend: BackendId::new(1),
+            address: "10.0.0.1:7420".to_owned(),
+        }
+    );
+
+    // The leader resolves itself.
+    let leader = DocumentStore::new(
+        Arc::new(build("10.0.0.1:7420", "10.0.0.2:7420")),
+        Arc::new(MemoryBackend::new()),
+    )
+    .with_local_backend_id(BackendId::new(1));
+    assert_eq!(
+        leader.resolve_leader().expect("resolve"),
+        LeaderResolution::Local
+    );
+
+    // Buckets without a replica set resolve no per-bucket leader.
+    assert_eq!(
+        follower
+            .replica_leader_address(BucketId::new(2))
+            .expect("address"),
+        None
+    );
+    assert_eq!(
+        follower
+            .replica_leader_address(BucketId::new(1))
+            .expect("address"),
+        Some("10.0.0.1:7420".to_owned())
+    );
+    assert_eq!(
+        leader
+            .replica_leader_address(BucketId::new(1))
+            .expect("address"),
+        None
+    );
+}
+
+#[tokio::test]
+async fn lease_heartbeat_entries_replicate_to_follower() {
+    use recolith_catalog::{BackendDescriptor, ReplicaMember, ReplicaRole, ReplicaSet};
+    use recolith_server::run_lease_heartbeat;
+
+    let build = || {
+        let catalog = catalog();
+        catalog
+            .register_backend(BackendDescriptor::new(
+                BackendId::new(1),
+                "node-a",
+                "10.0.0.1:7420",
+            ))
+            .expect("backend a");
+        catalog
+            .register_backend(BackendDescriptor::new(
+                BackendId::new(2),
+                "node-b",
+                "10.0.0.2:7420",
+            ))
+            .expect("backend b");
+        catalog
+            .set_replicas(ReplicaSet::new(
+                BucketId::new(1),
+                "us-east",
+                vec![
+                    ReplicaMember::new(BackendId::new(1), ReplicaRole::Leader),
+                    ReplicaMember::new(BackendId::new(2), ReplicaRole::Follower),
+                ],
+            ))
+            .expect("replica set");
+        catalog
+    };
+
+    let backend_f = Arc::new(MemoryBackend::new());
+    let leader = Arc::new(
+        DocumentStore::new(Arc::new(build()), Arc::new(MemoryBackend::new()))
+            .with_local_backend_id(BackendId::new(1)),
+    );
+    let follower = DocumentStore::new(Arc::new(build()), backend_f.clone())
+        .with_local_backend_id(BackendId::new(2));
+
+    tokio::spawn(run_lease_heartbeat(
+        Arc::clone(&leader),
+        1,
+        30,
+        Arc::new(recolith_server::ServerMetrics::new()),
+    ));
+    tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+
+    // The heartbeat logged lease entries alongside the lease record.
+    let entries = leader.replication_entries(0, 0, 100).expect("entries");
+    let lease_payload = entries
+        .iter()
+        .rev()
+        .find(|entry| entry.lease)
+        .expect("heartbeat must append lease entries to the log")
+        .payload
+        .clone();
+
+    // The follower installs the lease locally from the log entries.
+    follower.replicate_apply(&entries).expect("apply");
+
+    let storage = backend_f.snapshot().expect("snapshot");
+    let mut key = b"\0recolith/repllease/".to_vec();
+    key.extend_from_slice(&BucketId::new(1).get().to_be_bytes());
+    let record = storage
+        .get(&key)
+        .expect("lease read")
+        .expect("lease installed on follower");
+    assert_eq!(record, lease_payload);
 }

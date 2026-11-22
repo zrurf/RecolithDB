@@ -501,9 +501,18 @@ pub(crate) fn replication_fetch<B: StorageBackend>(
     check_meta(store, request.meta.as_ref())?;
     require_admin(principal, "*", "*")?;
     if request.seed {
-        let (seed_entries, _last_key, has_more) = store
+        let (mut seed_entries, _last_key, has_more) = store
             .replication_seed_entries(&request.seed_after, request.limit as usize)
             .map_err(map_document)?;
+        if request.seed_after.is_empty() {
+            // The first seed page carries the source's catalog snapshot and
+            // current leases so the follower resolves metadata, the current
+            // leader, and lease validity from the source itself.
+            let catalog_entry = store.catalog_replication_entry().map_err(map_document)?;
+            seed_entries.insert(0, catalog_entry);
+            let lease_entries = store.lease_replication_entries().map_err(map_document)?;
+            seed_entries.extend(lease_entries);
+        }
         let (head_ts, head_seq) = store.replication_head().map_err(map_document)?;
         let response = ReplicationFetchResponse {
             leader_generation: store.catalog_generation().get(),

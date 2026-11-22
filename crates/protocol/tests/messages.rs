@@ -610,6 +610,7 @@ fn roundtrips_replication_fetch_messages() {
             ttl_seconds: 0,
             collection_id: 1,
             catalog: false,
+            lease: false,
         }],
         latest_commit_ts: 5,
         latest_sequence: 2,

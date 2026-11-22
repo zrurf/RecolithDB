@@ -1,8 +1,13 @@
 //! Follower-side replication worker.
 //!
-//! The worker polls a leader through the client protocol, applies fetched
-//! log entries into the local store, and persists the cursor so restarts
-//! resume from the applied position.
+//! The worker resolves the current leader from its local catalog, polls it
+//! through the client protocol, applies fetched log entries into the local
+//! store, and persists the cursor so restarts resume from the applied
+//! position. Seeding runs against every new polling source — on startup,
+//! after failover, or when falling back to a configured seed — because a
+//! source's log may not cover entries the cursor references. A seed applies
+//! the source's catalog snapshot and full data, so the follower converges on
+//! metadata and data together.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -11,13 +16,9 @@ use recolith_backend::StorageBackend;
 use recolith_client::ClientError;
 use recolith_protocol::messages::ReplicationFetchRequest;
 
-use crate::document::DocumentStore;
+use crate::document::{DocumentStore, LeaderResolution};
 use crate::metrics::ServerMetrics;
 
-/// Polls the leader for replication entries and applies them locally.
-///
-/// Connection failures and apply failures are logged and counted; the loop
-/// reconnects and retries on the next tick.
 /// Computes the poll delay after consecutive failures.
 ///
 /// The delay doubles per failure from the base interval up to a 60 second
@@ -34,43 +35,120 @@ pub fn replication_backoff_ms(base_ms: u64, failures: u32) -> u64 {
         .max(base_ms)
 }
 
+/// Polls the current leader for replication entries and applies them locally.
+///
+/// The poll source is resolved from the local catalog first (the unique
+/// replica leader's advertised address) and falls back to the configured
+/// seeds. A leader does not poll anyone. Connection failures and apply
+/// failures are logged and counted; the loop reconnects and retries on the
+/// next tick with exponential backoff.
 pub async fn run_replication_follower<B: StorageBackend>(
     store: Arc<DocumentStore<B>>,
-    leader: String,
+    seeds: Vec<String>,
     auth_token: Option<Vec<u8>>,
     poll_interval_ms: u64,
     metrics: Arc<ServerMetrics>,
 ) {
-    if poll_interval_ms == 0 {
+    if poll_interval_ms == 0 || seeds.is_empty() {
         return;
     }
-    let mut connection = None;
+    let mut connection: Option<(recolith_client::Client, String)> = None;
+    let mut last_source: Option<String> = None;
     let mut failures = 0_u32;
+    let mut seed_needed = true;
     loop {
         tokio::time::sleep(Duration::from_millis(replication_backoff_ms(
             poll_interval_ms,
             failures,
         )))
         .await;
-        let client = match connection.as_mut() {
-            Some(client) => client,
-            None => {
-                let mut config = recolith_client::ClientConfig::new(leader.clone());
+        let resolution = match store.resolve_leader() {
+            Ok(resolution) => resolution,
+            Err(error) => {
+                tracing::warn!(%error, "replication leader resolution failed");
+                continue;
+            }
+        };
+        if resolution == LeaderResolution::Local {
+            // This backend leads the catalog's replica sets; its own log is
+            // authoritative and polling is unnecessary.
+            if let Some((mut client, _)) = connection.take() {
+                let _ = client.close().await;
+            }
+            seed_needed = true;
+            failures = 0;
+            continue;
+        }
+        let mut candidates = Vec::new();
+        if let LeaderResolution::Remote { address, .. } = &resolution {
+            candidates.push(address.clone());
+        }
+        for seed in &seeds {
+            if !candidates.contains(seed) {
+                candidates.push(seed.clone());
+            }
+        }
+        // Drop the connection when its source is no longer a candidate, for
+        // example after the catalog switched to a promoted leader.
+        if let Some((_, source)) = connection.as_ref()
+            && !candidates.contains(source)
+        {
+            if let Some((mut client, _)) = connection.take() {
+                let _ = client.close().await;
+            }
+            seed_needed = true;
+        }
+        if connection.is_none() {
+            let mut established = None;
+            for candidate in &candidates {
+                let mut config = recolith_client::ClientConfig::new(candidate.clone());
                 config.auth_token = auth_token.clone();
                 match recolith_client::Client::connect(config).await {
                     Ok(client) => {
-                        tracing::info!(%leader, "replication follower connected");
-                        connection = Some(client);
-                        connection.as_mut().expect("just connected")
+                        tracing::info!(source = %candidate, "replication follower connected");
+                        established = Some((client, candidate.clone()));
+                        break;
                     }
                     Err(error) => {
                         metrics.replication_error();
                         failures = failures.saturating_add(1);
-                        tracing::warn!(%leader, %error, "replication connect failed");
-                        continue;
+                        tracing::warn!(source = %candidate, %error, "replication connect failed");
                     }
                 }
             }
+            let Some((client, address)) = established else {
+                continue;
+            };
+            // A different address may hold a shorter log than the cursor
+            // assumes — for example a promoted follower's log starts at its
+            // promotion. Re-seed so the local state converges on the new
+            // source's full data.
+            if last_source
+                .as_ref()
+                .is_some_and(|previous| previous != &address)
+            {
+                seed_needed = true;
+            }
+            last_source = Some(address.clone());
+            connection = Some((client, address));
+        }
+        if seed_needed {
+            let Some((client, _)) = connection.as_mut() else {
+                continue;
+            };
+            if seed_from_source(&store, client, &metrics).await {
+                seed_needed = false;
+                failures = 0;
+            } else {
+                failures = failures.saturating_add(1);
+                if let Some((mut closed, _)) = connection.take() {
+                    let _ = closed.close().await;
+                }
+            }
+            continue;
+        }
+        let Some((client, _)) = connection.as_mut() else {
+            continue;
         };
         let (since_commit_ts, since_sequence_u16) = match store.replication_cursor() {
             Ok(cursor) => cursor,
@@ -91,6 +169,12 @@ pub async fn run_replication_follower<B: StorageBackend>(
         match client.replication_fetch(&request).await {
             Ok(response) => {
                 metrics.replication_leader_position(response.latest_commit_ts);
+                // Track the source head so a promotion after a partial
+                // catch-up still allocates commit timestamps above every
+                // position the source may have used.
+                if let Err(error) = store.observe_replication_head(response.latest_commit_ts) {
+                    tracing::warn!(%error, "replication clock observe failed");
+                }
                 if !response.entries.is_empty() {
                     match store.replicate_apply(&response.entries) {
                         Ok(stats) => {
@@ -140,98 +224,111 @@ pub async fn run_replication_follower<B: StorageBackend>(
                     ..
                 },
             ) => {
-                // The leader's log was compacted past this follower's cursor.
-                // Switch to seed mode: fetch the leader's full data as
-                // replication entries and apply them, then resume normal
-                // incremental replication from the leader's head.
-                tracing::info!("entering seed mode: leader log compacted past cursor");
-                if connection.is_none() {
-                    let mut config = recolith_client::ClientConfig::new(leader.clone());
-                    config.auth_token = auth_token.clone();
-                    match recolith_client::Client::connect(config).await {
-                        Ok(client) => connection = Some(client),
-                        Err(connect_error) => {
-                            metrics.replication_error();
-                            tracing::warn!(%connect_error, "seed connect failed");
-                            continue;
-                        }
+                // The source's log was compacted past this follower's
+                // cursor; rebuild the full state from the same source.
+                tracing::info!("source log compacted past cursor; re-seeding");
+                if !seed_from_source(&store, client, &metrics).await {
+                    metrics.replication_error();
+                    if let Some((mut closed, _)) = connection.take() {
+                        let _ = closed.close().await;
                     }
                 }
-                let client = connection.as_mut().expect("connected above");
-                let mut seed_after = Vec::new();
-                // Record the leader's head from the first seed response so
-                // the post-seed cursor includes writes made during seeding.
-                let mut seed_start_head: Option<u64> = None;
-                loop {
-                    let seed_request = ReplicationFetchRequest {
-                        meta: None,
-                        since_commit_ts: 0,
-                        since_sequence: 0,
-                        limit: 500,
-                        seed: true,
-                        seed_after: seed_after.clone(),
-                    };
-                    match client.replication_fetch(&seed_request).await {
-                        Ok(response) => {
-                            if seed_start_head.is_none() {
-                                seed_start_head = Some(response.latest_commit_ts);
-                            }
-                            if response.entries.is_empty() && response.seed_complete {
-                                break;
-                            }
-                            match store.replicate_apply(&response.entries) {
-                                Ok(stats) => {
-                                    metrics.replication_applied(stats.puts + stats.deletes);
-                                }
-                                Err(apply_error) => {
-                                    metrics.replication_error();
-                                    tracing::warn!(
-                                        %apply_error,
-                                        "seed apply failed"
-                                    );
-                                    break;
-                                }
-                            }
-                            if let Some(last) = response.entries.last() {
-                                seed_after = recolith_storage::encode_record_key(
-                                    recolith_common::BucketId::new(last.bucket_id),
-                                    recolith_common::PartitionId::new(last.partition),
-                                    &last.document_key,
-                                    recolith_common::FragmentId::new(last.fragment_id),
-                                    &last.subkey,
-                                );
-                            }
-                            if response.seed_complete {
-                                break;
-                            }
-                        }
-                        Err(fetch_error) => {
-                            metrics.replication_error();
-                            tracing::warn!(%fetch_error, "seed fetch failed");
-                            if let Some(mut closed) = connection.take() {
-                                let _ = closed.close().await;
-                            }
-                            break;
-                        }
-                    }
-                }
-                // After seeding, set cursor to the leader's head at seed
-                // START so the next incremental fetch picks up writes made
-                // during the seed (the seed data already reflects them, but
-                // re-applying is harmless since log entries are ordered).
-                let cursor_ts = seed_start_head.unwrap_or(0);
-                store.set_replication_cursor(cursor_ts, 0).unwrap_or(());
                 failures = 0;
-                tracing::info!("seed mode complete; resuming normal replication");
             }
             Err(error) => {
                 metrics.replication_error();
                 failures = failures.saturating_add(1);
                 tracing::warn!(%error, "replication fetch failed");
-                if let Some(mut closed) = connection.take() {
+                if let Some((mut closed, _)) = connection.take() {
                     let _ = closed.close().await;
                 }
             }
         }
     }
+}
+
+/// Applies the source's catalog snapshot and full data as replication
+/// entries.
+///
+/// Returns `true` when the seed completed; only then is the cursor set to
+/// the seed start head so entries written during the seed are re-applied
+/// incrementally. A failed seed leaves the cursor untouched and the caller
+/// retries from scratch — seed applies are idempotent.
+async fn seed_from_source<B: StorageBackend>(
+    store: &DocumentStore<B>,
+    client: &mut recolith_client::Client,
+    metrics: &ServerMetrics,
+) -> bool {
+    let mut seed_after = Vec::new();
+    let mut seed_start_head: Option<u64> = None;
+    loop {
+        let seed_request = ReplicationFetchRequest {
+            meta: None,
+            since_commit_ts: 0,
+            since_sequence: 0,
+            limit: 500,
+            seed: true,
+            seed_after: seed_after.clone(),
+        };
+        match client.replication_fetch(&seed_request).await {
+            Ok(response) => {
+                metrics.replication_leader_position(response.latest_commit_ts);
+                if seed_start_head.is_none() {
+                    seed_start_head = Some(response.latest_commit_ts);
+                }
+                if response.entries.is_empty() && response.seed_complete {
+                    break;
+                }
+                if response.entries.is_empty() {
+                    // A page without entries and without completion would
+                    // repeat forever; treat it as source misbehavior.
+                    metrics.replication_error();
+                    tracing::warn!("seed source returned an empty incomplete page");
+                    return false;
+                }
+                match store.replicate_apply(&response.entries) {
+                    Ok(stats) => {
+                        metrics.replication_applied(stats.puts + stats.deletes);
+                    }
+                    Err(apply_error) => {
+                        metrics.replication_error();
+                        tracing::warn!(%apply_error, "seed apply failed");
+                        return false;
+                    }
+                }
+                // Catalog and lease entries carry no record key, so only a
+                // data entry may advance the seed pagination.
+                if let Some(last) = response.entries.last()
+                    && !last.catalog
+                    && !last.lease
+                {
+                    seed_after = recolith_storage::encode_record_key(
+                        recolith_common::BucketId::new(last.bucket_id),
+                        recolith_common::PartitionId::new(last.partition),
+                        &last.document_key,
+                        recolith_common::FragmentId::new(last.fragment_id),
+                        &last.subkey,
+                    );
+                }
+                if response.seed_complete {
+                    break;
+                }
+            }
+            Err(fetch_error) => {
+                metrics.replication_error();
+                tracing::warn!(%fetch_error, "seed fetch failed");
+                return false;
+            }
+        }
+    }
+    let Some(head) = seed_start_head else {
+        return false;
+    };
+    if let Err(error) = store.set_replication_cursor(head, 0) {
+        metrics.replication_error();
+        tracing::warn!(%error, "seed cursor persist failed");
+        return false;
+    }
+    tracing::info!("seed complete; resuming incremental replication");
+    true
 }

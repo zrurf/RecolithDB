@@ -157,6 +157,43 @@ impl BatchedCommitClock {
         Err(BackendError::Conflict.into())
     }
 
+    /// Advances the clock so future reservations stay above `commit_ts`.
+    ///
+    /// Replication apply calls this with the applied batch head: a follower
+    /// must never allocate commit timestamps at or below entries it has
+    /// applied, or a promoted follower would hand out timestamps other nodes
+    /// already used and break cursor ordering. Any unused remainder of the
+    /// current reserved range is skipped.
+    ///
+    /// Returns whether the persisted high-water mark moved forward.
+    ///
+    /// # Errors
+    ///
+    /// Backend errors are returned from the staging write.
+    pub fn observe<B: StorageBackend>(&self, backend: &B, commit_ts: u64) -> Result<bool> {
+        let mut state = self
+            .state
+            .lock()
+            .map_err(|_| TransactionError::ClockLockPoisoned)?;
+        if commit_ts < state.next {
+            return Ok(false);
+        }
+        let mut transaction = backend.begin(TxnOptions::default())?;
+        let current = read_clock(&mut transaction, &self.key)?;
+        if commit_ts <= current {
+            transaction.rollback();
+            state.next = current.saturating_add(1);
+            state.end = state.next;
+            return Ok(false);
+        }
+        transaction.put(&self.key, commit_ts.to_be_bytes().to_vec());
+        transaction.commit()?;
+        state.next = commit_ts.saturating_add(1);
+        state.end = state.next;
+
+        Ok(true)
+    }
+
     /// Returns the configured range size.
     #[must_use]
     pub const fn batch_size(&self) -> u64 {

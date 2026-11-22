@@ -25,7 +25,7 @@ use recolith_protocol::messages::{
 use recolith_security::{Principal, unix_seconds};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
-use crate::document::DocumentStore;
+use crate::document::{DocumentStore, LeaderResolution};
 use crate::metrics::ServerMetrics;
 use crate::net::{SERVER_VERSION, ServerConfig};
 use crate::observability::{hex, opcode_name, should_log_slow};
@@ -34,6 +34,24 @@ use super::operations::{self, OperationDiagnostics, OperationError, OperationRes
 
 const DEFAULT_STREAM_CHUNK: u32 = 100;
 const MAX_STREAM_CHUNK: u32 = 1_000;
+
+/// Resolves the current write-forwarding target.
+///
+/// The catalog leader's advertised address wins when the local catalog
+/// resolves one. [`LeaderResolution::Local`] returns `None`: this backend
+/// leads the catalog's replica sets, so requests apply locally instead of
+/// being forwarded to a configured — possibly stale — endpoint. With no
+/// catalog guidance the configured static endpoint is used.
+fn proxy_target<B: StorageBackend>(
+    store: &DocumentStore<B>,
+    config: &ServerConfig,
+) -> Option<String> {
+    match store.resolve_leader() {
+        Ok(LeaderResolution::Remote { address, .. }) => Some(address),
+        Ok(LeaderResolution::Local) => None,
+        Ok(LeaderResolution::Unknown) | Err(_) => config.leader_proxy.clone(),
+    }
+}
 
 /// Logs one operation that exceeded the configured slow threshold.
 fn log_slow_operation(
@@ -257,37 +275,38 @@ pub(crate) async fn run<B: StorageBackend, S: AsyncRead + AsyncWrite + Unpin + S
         }
         // Catalog write forwarding: followers forward catalog changes to the
         // leader before local processing, keeping the leader as the single
-        // catalog authority.
-        #[allow(clippy::collapsible_if)]
-        if is_catalog_write_operation(header.opcode()) && config.leader_proxy.is_some() {
-            if let Some(leader) = &config.leader_proxy {
-                let proxy_started = std::time::Instant::now();
-                let mut proxy_client = recolith_client::Client::connect(
-                    recolith_client::ClientConfig::new(leader.clone()),
-                )
+        // catalog authority. Forwarding stays opt-in through the configured
+        // proxy endpoint; dynamic resolution only replaces the target.
+        if is_catalog_write_operation(header.opcode())
+            && config.leader_proxy.is_some()
+            && let Some(leader) = proxy_target(&store, &config)
+        {
+            let proxy_started = std::time::Instant::now();
+            let mut proxy_client = recolith_client::Client::connect(
+                recolith_client::ClientConfig::new(leader.clone()),
+            )
+            .await
+            .map_err(|e| {
+                std::io::Error::new(std::io::ErrorKind::ConnectionRefused, e.to_string())
+            })?;
+            let response_body = proxy_client
+                .raw_request(header.opcode(), &proxy_body)
                 .await
                 .map_err(|e| {
                     std::io::Error::new(std::io::ErrorKind::ConnectionRefused, e.to_string())
                 })?;
-                let response_body = proxy_client
-                    .raw_request(header.opcode(), &proxy_body)
-                    .await
-                    .map_err(|e| {
-                        std::io::Error::new(std::io::ErrorKind::ConnectionRefused, e.to_string())
-                    })?;
-                proxy_client
-                    .close()
-                    .await
-                    .map_err(|e| std::io::Error::other(e.to_string()))?;
-                let response_header =
-                    FrameHeader::new(header.opcode(), header.request_id()).as_response(status::OK);
-                let frame = codec.encode(&response_header, &response_body)?;
-                stream.write_all(&frame).await?;
-                config
-                    .metrics
-                    .observe_latency(header.opcode(), proxy_started.elapsed());
-                continue;
-            }
+            proxy_client
+                .close()
+                .await
+                .map_err(|e| std::io::Error::other(e.to_string()))?;
+            let response_header =
+                FrameHeader::new(header.opcode(), header.request_id()).as_response(status::OK);
+            let frame = codec.encode(&response_header, &response_body)?;
+            stream.write_all(&frame).await?;
+            config
+                .metrics
+                .observe_latency(header.opcode(), proxy_started.elapsed());
+            continue;
         }
         match header.opcode() {
             opcode::PING
@@ -343,44 +362,69 @@ pub(crate) async fn run<B: StorageBackend, S: AsyncRead + AsyncWrite + Unpin + S
                     {
                         // Transparent write proxy: forward to the leader and
                         // return its response to the original client.
-                        log_slow_operation(
-                            &config,
-                            header.opcode(),
-                            header.request_id(),
-                            elapsed,
-                            status::OK,
-                            &OperationDiagnostics::default(),
-                        );
-                        let leader = config.leader_proxy.as_ref().expect("checked above");
-                        let mut proxy_client = recolith_client::Client::connect(
-                            recolith_client::ClientConfig::new(leader.clone()),
-                        )
-                        .await
-                        .map_err(|e| {
-                            std::io::Error::new(
-                                std::io::ErrorKind::ConnectionRefused,
-                                e.to_string(),
-                            )
-                        })?;
-                        let response_body = proxy_client
-                            .raw_request(header.opcode(), &proxy_body)
-                            .await
-                            .map_err(|e| {
-                                std::io::Error::new(
-                                    std::io::ErrorKind::ConnectionRefused,
-                                    e.to_string(),
+                        match proxy_target(&store, &config) {
+                            Some(leader) => {
+                                log_slow_operation(
+                                    &config,
+                                    header.opcode(),
+                                    header.request_id(),
+                                    elapsed,
+                                    status::OK,
+                                    &OperationDiagnostics::default(),
+                                );
+                                let mut proxy_client = recolith_client::Client::connect(
+                                    recolith_client::ClientConfig::new(leader),
                                 )
-                            })?;
-                        proxy_client
-                            .close()
-                            .await
-                            .map_err(|e| std::io::Error::other(e.to_string()))?;
-                        let response_header =
-                            FrameHeader::new(header.opcode(), header.request_id())
-                                .as_response(status::OK);
-                        let frame = codec.encode(&response_header, &response_body)?;
-                        stream.write_all(&frame).await?;
-                        config.metrics.observe_latency(header.opcode(), elapsed);
+                                .await
+                                .map_err(|e| {
+                                    std::io::Error::new(
+                                        std::io::ErrorKind::ConnectionRefused,
+                                        e.to_string(),
+                                    )
+                                })?;
+                                let response_body = proxy_client
+                                    .raw_request(header.opcode(), &proxy_body)
+                                    .await
+                                    .map_err(|e| {
+                                        std::io::Error::new(
+                                            std::io::ErrorKind::ConnectionRefused,
+                                            e.to_string(),
+                                        )
+                                    })?;
+                                proxy_client
+                                    .close()
+                                    .await
+                                    .map_err(|e| std::io::Error::other(e.to_string()))?;
+                                let response_header =
+                                    FrameHeader::new(header.opcode(), header.request_id())
+                                        .as_response(status::OK);
+                                let frame = codec.encode(&response_header, &response_body)?;
+                                stream.write_all(&frame).await?;
+                                config.metrics.observe_latency(header.opcode(), elapsed);
+                            }
+                            None => {
+                                // The catalog says this backend leads every
+                                // replica set while the write was still
+                                // rejected; surface the original error.
+                                log_slow_operation(
+                                    &config,
+                                    header.opcode(),
+                                    header.request_id(),
+                                    elapsed,
+                                    error.status(),
+                                    &OperationDiagnostics::default(),
+                                );
+                                send_error(
+                                    &mut stream,
+                                    &codec,
+                                    &config.metrics,
+                                    header.request_id(),
+                                    error.status(),
+                                    error.message(),
+                                )
+                                .await?;
+                            }
+                        }
                     }
                     Err(error) => {
                         log_slow_operation(

@@ -8,20 +8,15 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use recolith_backend::{Snapshot, StorageBackend, Transaction};
+use recolith_backend::{Snapshot, StorageBackend};
 use recolith_catalog::CatalogAlter;
 use recolith_common::BucketId;
 
-use crate::document::DocumentStore;
+use crate::document::{DocumentStore, lease_record_key};
 use crate::metrics::ServerMetrics;
 
-const LEASE_PREFIX: &[u8] = b"\0recolith/repllease/";
-
 fn lease_key(bucket_id: BucketId) -> Vec<u8> {
-    let mut key = Vec::with_capacity(LEASE_PREFIX.len() + 8);
-    key.extend_from_slice(LEASE_PREFIX);
-    key.extend_from_slice(&bucket_id.get().to_be_bytes());
-    key
+    lease_record_key(bucket_id)
 }
 
 /// Returns `(leader_backend_id, expiry_unix_micros)` for the bucket's lease,
@@ -99,25 +94,11 @@ pub async fn run_lease_heartbeat<B: StorageBackend>(
         let expiry = now + (ttl_secs * 1_000_000);
 
         for bucket_id in &buckets {
-            let key = lease_key(*bucket_id);
-            let value: Vec<u8> = local
-                .to_be_bytes()
-                .iter()
-                .chain(expiry.to_be_bytes().iter())
-                .copied()
-                .collect();
-            let mut transaction = match store.backend().begin(Default::default()) {
-                Ok(txn) => txn,
-                Err(error) => {
-                    metrics.replication_error();
-                    tracing::warn!(%error, "lease heartbeat: begin failed");
-                    break;
-                }
-            };
-            transaction.put(&key, value);
-            if let Err(error) = transaction.commit() {
+            // The lease record and its replication entry commit together so
+            // followers install the lease from the log.
+            if let Err(error) = store.capture_replication_lease(*bucket_id, local, expiry) {
                 metrics.replication_error();
-                tracing::warn!(%error, "lease heartbeat: commit failed");
+                tracing::warn!(%error, "lease heartbeat: capture failed");
                 break;
             }
         }

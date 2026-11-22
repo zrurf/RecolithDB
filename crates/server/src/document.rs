@@ -45,6 +45,15 @@ const REPLICATION_LOG_PREFIX: &[u8] = b"\0recolith/repllog/";
 const REPLICATION_CURSOR_KEY: &[u8] = b"\0recolith/replcursor";
 const REPLICATION_FOLLOWER_PREFIX: &[u8] = b"\0recolith/replfollow/";
 const REPLICATION_COMPACTED_KEY: &[u8] = b"\0recolith/replcompacted";
+const LEASE_PREFIX: &[u8] = b"\0recolith/repllease/";
+
+/// Builds the backend key holding one bucket's leader lease record.
+pub(crate) fn lease_record_key(bucket_id: BucketId) -> Vec<u8> {
+    let mut key = Vec::with_capacity(LEASE_PREFIX.len() + 8);
+    key.extend_from_slice(LEASE_PREFIX);
+    key.extend_from_slice(&bucket_id.get().to_be_bytes());
+    key
+}
 
 /// Why one replication entry could not be applied.
 enum ApplySkip {
@@ -67,6 +76,8 @@ pub struct ReplicationApplyStats {
     pub errors: u64,
     /// Catalog snapshots installed.
     pub catalogs: u64,
+    /// Lease heartbeats installed.
+    pub leases: u64,
 }
 
 fn replication_log_key(commit_ts: u64, sequence: u16) -> Vec<u8> {
@@ -387,6 +398,23 @@ impl fmt::Display for DocumentError {
 
 impl std::error::Error for DocumentError {}
 
+/// Outcome of resolving the replica leader from the local catalog.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum LeaderResolution {
+    /// This backend is the unique replica leader in the catalog.
+    Local,
+    /// A unique leader exists with a non-empty advertised address.
+    Remote {
+        /// Leader backend identifier.
+        backend: BackendId,
+        /// Advertised `host:port` address of the leader.
+        address: String,
+    },
+    /// No catalog guidance: no replica sets, split leaders, or a missing
+    /// descriptor address. Callers fall back to configured endpoints.
+    Unknown,
+}
+
 impl From<CatalogError> for DocumentError {
     fn from(error: CatalogError) -> Self {
         Self::Catalog(error)
@@ -551,6 +579,69 @@ impl<B: StorageBackend> DocumentStore<B> {
     /// Returns [`DocumentError`] if an internal catalog lock is poisoned.
     pub fn catalog_snapshot(&self) -> Result<CatalogSnapshot, DocumentError> {
         Ok(self.catalog().snapshot()?)
+    }
+
+    /// Resolves the replica leader from the local catalog.
+    ///
+    /// Returns [`LeaderResolution::Remote`] only when every replica set
+    /// agrees on one leader with a non-empty advertised address; otherwise
+    /// the catalog gives no guidance and callers fall back to configured
+    /// endpoints.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DocumentError`] if the catalog lock is poisoned.
+    pub fn resolve_leader(&self) -> Result<LeaderResolution, DocumentError> {
+        let snapshot = self.catalog_snapshot()?;
+        let mut leaders = snapshot.replica_sets.values().map(|set| set.leader().get());
+        let Some(leader) = leaders.next() else {
+            return Ok(LeaderResolution::Unknown);
+        };
+        if leaders.any(|other| other != leader) {
+            return Ok(LeaderResolution::Unknown);
+        }
+        if leader == self.local_backend_id().get() {
+            return Ok(LeaderResolution::Local);
+        }
+        let address = snapshot
+            .backends
+            .get(&BackendId::new(leader))
+            .map(|descriptor| descriptor.address().to_owned())
+            .unwrap_or_default();
+        if address.is_empty() {
+            return Ok(LeaderResolution::Unknown);
+        }
+        Ok(LeaderResolution::Remote {
+            backend: BackendId::new(leader),
+            address,
+        })
+    }
+
+    /// Resolves the replica leader address for one bucket.
+    ///
+    /// Returns `None` when the bucket has no replica set, its leader has no
+    /// advertised address, or the leader is this backend.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DocumentError`] if the catalog lock is poisoned.
+    pub fn replica_leader_address(
+        &self,
+        bucket: BucketId,
+    ) -> Result<Option<String>, DocumentError> {
+        let snapshot = self.catalog_snapshot()?;
+        let Some(set) = snapshot.replica_sets.get(&bucket) else {
+            return Ok(None);
+        };
+        let leader = set.leader();
+        if leader == self.local_backend_id() {
+            return Ok(None);
+        }
+        let Some(descriptor) = snapshot.backends.get(&leader) else {
+            return Ok(None);
+        };
+        let address = descriptor.address();
+        Ok((!address.is_empty()).then(|| address.to_owned()))
     }
 
     /// Writes a consistent logical backup into the configured directory.
@@ -2373,6 +2464,7 @@ impl<B: StorageBackend> DocumentStore<B> {
                 ttl_seconds: 0,
                 collection_id: 0,
                 catalog: false,
+                lease: false,
             });
             last_key = key;
         }
@@ -2507,6 +2599,20 @@ impl<B: StorageBackend> DocumentStore<B> {
         let mut last: Option<(u64, u16)> = None;
 
         for entry in entries {
+            if entry.lease {
+                match self.apply_replication_lease(entry) {
+                    Ok(()) => stats.leases += 1,
+                    Err(ApplySkip::Transient(error)) => {
+                        return Err(error);
+                    }
+                    Err(ApplySkip::Skip(reason)) => {
+                        stats.skips += 1;
+                        tracing::debug!(%reason, "lease entry skipped");
+                    }
+                }
+                last = Some((entry.commit_ts, entry.sequence as u16));
+                continue;
+            }
             if entry.catalog {
                 match self.apply_replication_catalog(entry) {
                     Ok(()) => {
@@ -2549,9 +2655,32 @@ impl<B: StorageBackend> DocumentStore<B> {
 
         if let Some((commit_ts, sequence)) = last {
             self.store_replication_cursor(commit_ts, sequence)?;
+            // Keep the local clock above applied entries so that a follower
+            // promoted to leader allocates commit timestamps no other node
+            // has used.
+            self.clock.observe(self.backend.as_ref(), commit_ts)?;
         }
 
         Ok(stats)
+    }
+
+    fn apply_replication_lease(&self, entry: &ReplicationEntry) -> Result<(), ApplySkip> {
+        if entry.payload.len() != 16 {
+            return Err(ApplySkip::Skip("malformed lease record".to_owned()));
+        }
+        let mut transaction = self
+            .backend
+            .begin(TxnOptions::default())
+            .map_err(|error| ApplySkip::Transient(error.into()))?;
+        transaction.put(
+            &lease_record_key(BucketId::new(entry.bucket_id)),
+            entry.payload.clone(),
+        );
+        transaction
+            .commit()
+            .map_err(|error| ApplySkip::Transient(error.into()))?;
+
+        Ok(())
     }
 
     fn apply_replication_entry(&self, entry: &ReplicationEntry) -> Result<(), ApplySkip> {
@@ -2769,6 +2898,50 @@ impl<B: StorageBackend> DocumentStore<B> {
         sequence: u16,
     ) -> Result<(), DocumentError> {
         self.store_replication_cursor(commit_ts, sequence)
+    }
+
+    /// Builds the replication entry carrying the current catalog snapshot.
+    ///
+    /// Seed responses prepend this entry so a follower resolves bucket
+    /// metadata and the current leader from the source instead of relying
+    /// only on a local bootstrap file.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DocumentError`] for catalog encoding failures.
+    pub fn catalog_replication_entry(&self) -> Result<ReplicationEntry, DocumentError> {
+        catalog_snapshot_entry(self)
+    }
+
+    /// Persists one lease record and its replication entry atomically.
+    pub(crate) fn capture_replication_lease(
+        &self,
+        bucket_id: BucketId,
+        backend_id: u64,
+        expiry_micros: u64,
+    ) -> Result<(), DocumentError> {
+        capture_replication_lease(self, bucket_id, backend_id, expiry_micros)
+    }
+
+    /// Builds lease replication entries for every persisted lease record.
+    pub(crate) fn lease_replication_entries(&self) -> Result<Vec<ReplicationEntry>, DocumentError> {
+        lease_replication_entries(self)
+    }
+
+    /// Advances the local commit clock above the replication source's head.
+    ///
+    /// The follower worker feeds the source's reported head on every poll so
+    /// a follower promoted to leader allocates commit timestamps no other
+    /// node has used, even when it had not applied every entry before the
+    /// source failed.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DocumentError`] for clock or backend failures.
+    pub fn observe_replication_head(&self, head_commit_ts: u64) -> Result<(), DocumentError> {
+        self.clock.observe(self.backend.as_ref(), head_commit_ts)?;
+
+        Ok(())
     }
 
     fn store_replication_cursor(&self, commit_ts: u64, sequence: u16) -> Result<(), DocumentError> {
@@ -3306,6 +3479,7 @@ fn capture_replication_put(
         ttl_seconds: ttl_seconds.unwrap_or(0),
         collection_id,
         catalog: false,
+        lease: false,
     };
     path.put_raw(
         &replication_log_key(commit_ts.get(), sequence),
@@ -3344,6 +3518,7 @@ fn capture_replication_delete(
         ttl_seconds: 0,
         collection_id,
         catalog: false,
+        lease: false,
     };
     path.put_raw(
         &replication_log_key(commit_ts.get(), sequence),
@@ -3351,13 +3526,10 @@ fn capture_replication_delete(
     );
 }
 
-/// Appends a catalog snapshot replication entry in its own transaction.
-///
-/// Called after a catalog change commits while the DDL and write gates are
-/// still held, so the log entry orders correctly against data entries.
-fn capture_replication_catalog(
+/// Builds the replication entry carrying the current catalog snapshot.
+fn catalog_snapshot_entry(
     store: &DocumentStore<impl StorageBackend>,
-) -> Result<(), DocumentError> {
+) -> Result<ReplicationEntry, DocumentError> {
     let entries = recolith_catalog::encode_catalog_entries(&store.catalog())?;
     let (keys, values): (Vec<Vec<u8>>, Vec<Vec<u8>>) = entries.into_iter().unzip();
     let generation = store.catalog().generation();
@@ -3366,9 +3538,9 @@ fn capture_replication_catalog(
         keys,
         values,
     };
-    let commit_ts = store.clock.reserve(store.backend.as_ref())?;
-    let entry = ReplicationEntry {
-        commit_ts: commit_ts.get(),
+
+    Ok(ReplicationEntry {
+        commit_ts: 0,
         sequence: 0,
         bucket_id: 0,
         partition: 0,
@@ -3382,6 +3554,108 @@ fn capture_replication_catalog(
         ttl_seconds: 0,
         collection_id: 0,
         catalog: true,
+        lease: false,
+    })
+}
+
+/// Persists one leader lease record and its replication log entry in the
+/// same transaction, so followers install the lease from the log instead of
+/// reading a record that only exists on the leader's backend.
+pub(crate) fn capture_replication_lease(
+    store: &DocumentStore<impl StorageBackend>,
+    bucket_id: BucketId,
+    backend_id: u64,
+    expiry_micros: u64,
+) -> Result<(), DocumentError> {
+    let payload: Vec<u8> = backend_id
+        .to_be_bytes()
+        .iter()
+        .chain(expiry_micros.to_be_bytes().iter())
+        .copied()
+        .collect();
+    let commit_ts = store.clock.reserve(store.backend.as_ref())?;
+    let entry = ReplicationEntry {
+        commit_ts: commit_ts.get(),
+        sequence: 0,
+        bucket_id: bucket_id.get(),
+        partition: 0,
+        fragment_id: 0,
+        document_key: Vec::new(),
+        subkey: Vec::new(),
+        deleted: false,
+        schema_id: 0,
+        schema_version: 0,
+        payload,
+        ttl_seconds: 0,
+        collection_id: 0,
+        catalog: false,
+        lease: true,
+    };
+    let mut transaction = store.backend.begin(TxnOptions::default())?;
+    transaction.put(&lease_record_key(bucket_id), entry.payload.clone());
+    transaction.put(
+        &replication_log_key(commit_ts.get(), 0),
+        entry.encode_to_vec(),
+    );
+    transaction.commit()?;
+
+    Ok(())
+}
+
+/// Builds lease replication entries for every persisted lease record.
+///
+/// Seed responses carry them so a freshly seeded follower does not act on a
+/// stale or missing lease while waiting for the next heartbeat entry.
+pub(crate) fn lease_replication_entries(
+    store: &DocumentStore<impl StorageBackend>,
+) -> Result<Vec<ReplicationEntry>, DocumentError> {
+    let storage = store.backend.snapshot()?;
+    let end = KeyRange::prefix(LEASE_PREFIX).end_bound().clone();
+    let records = storage.scan(
+        &KeyRange::new(Bound::Included(LEASE_PREFIX.to_vec()), end),
+        ScanOptions {
+            limit: None,
+            reverse: false,
+        },
+    )?;
+
+    Ok(records
+        .into_iter()
+        .filter(|(key, value)| key.len() == LEASE_PREFIX.len() + 8 && value.len() == 16)
+        .map(|(key, value)| ReplicationEntry {
+            commit_ts: 0,
+            sequence: 0,
+            bucket_id: u64::from_be_bytes(
+                key[LEASE_PREFIX.len()..].try_into().expect("eight bytes"),
+            ),
+            partition: 0,
+            fragment_id: 0,
+            document_key: Vec::new(),
+            subkey: Vec::new(),
+            deleted: false,
+            schema_id: 0,
+            schema_version: 0,
+            payload: value,
+            ttl_seconds: 0,
+            collection_id: 0,
+            catalog: false,
+            lease: true,
+        })
+        .collect())
+}
+
+/// Appends a catalog snapshot replication entry in its own transaction.
+///
+/// Called after a catalog change commits while the DDL and write gates are
+/// still held, so the log entry orders correctly against data entries.
+fn capture_replication_catalog(
+    store: &DocumentStore<impl StorageBackend>,
+) -> Result<(), DocumentError> {
+    let entry = catalog_snapshot_entry(store)?;
+    let commit_ts = store.clock.reserve(store.backend.as_ref())?;
+    let entry = ReplicationEntry {
+        commit_ts: commit_ts.get(),
+        ..entry
     };
     let mut transaction = store.backend.begin(TxnOptions::default())?;
     transaction.put(

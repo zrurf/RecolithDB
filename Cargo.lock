@@ -893,6 +893,7 @@ name = "recolith-client"
 version = "0.1.0"
 dependencies = [
  "prost",
+ "recolith-backend",
  "recolith-backend-fjall",
  "recolith-backend-memory",
  "recolith-catalog",
