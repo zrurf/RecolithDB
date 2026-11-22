@@ -232,6 +232,15 @@ pub struct ReplicationSettings {
     /// Poll interval in milliseconds.
     #[serde(default = "default_replication_poll_ms")]
     pub poll_interval_ms: u64,
+    /// Maximum replication log entries before a warning is emitted.
+    /// Zero means unlimited. This is a safety net: the operator should
+    /// investigate why followers are not reporting cursors.
+    #[serde(default = "default_max_log_entries")]
+    pub max_log_entries: u64,
+}
+
+fn default_max_log_entries() -> u64 {
+    1_000_000
 }
 
 impl Default for ReplicationSettings {
@@ -239,6 +248,7 @@ impl Default for ReplicationSettings {
         Self {
             leader: None,
             poll_interval_ms: default_replication_poll_ms(),
+            max_log_entries: default_max_log_entries(),
         }
     }
 }

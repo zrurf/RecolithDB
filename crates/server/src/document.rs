@@ -4,6 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::ops::Bound;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -445,6 +446,8 @@ pub struct DocumentStore<B: StorageBackend> {
     local_backend_id: BackendId,
     replication_cursors: Mutex<BTreeMap<u64, (u64, u16)>>,
     compacted_through: Mutex<Option<(u64, u16)>>,
+    log_count: AtomicU64,
+    max_log_entries: u64,
 }
 
 impl<B: StorageBackend> DocumentStore<B> {
@@ -471,7 +474,16 @@ impl<B: StorageBackend> DocumentStore<B> {
             local_backend_id: BackendId::new(0),
             replication_cursors: Mutex::new(loaded_cursors.clone()),
             compacted_through: Mutex::new(compacted_through),
+            log_count: AtomicU64::new(0),
+            max_log_entries: 0,
         }
+    }
+
+    /// Sets the maximum replication log entries before a warning.
+    #[must_use]
+    pub const fn with_max_log_entries(mut self, max: u64) -> Self {
+        self.max_log_entries = max;
+        self
     }
 
     /// Sets the backend identifier this store writes locally.
@@ -973,6 +985,7 @@ impl<B: StorageBackend> DocumentStore<B> {
         }
         let commit_ts = self.clock.reserve(self.backend.as_ref())?;
         path.write_fragments_at(&writes, commit_ts)?;
+        let mut capture_count = 0_u64;
         for (index, target) in targets.iter().enumerate() {
             capture_replication_put(
                 &mut path,
@@ -988,7 +1001,9 @@ impl<B: StorageBackend> DocumentStore<B> {
                 request.ttl_seconds(),
                 request.collection.get(),
             )?;
+            capture_count += 1;
         }
+        self.track_log_entries(capture_count);
         if request.ttl_seconds().is_some() {
             apply_ttl(
                 &mut path,
@@ -2189,6 +2204,17 @@ impl<B: StorageBackend> DocumentStore<B> {
         }
 
         Ok((0, 0))
+    }
+
+    fn track_log_entries(&self, count: u64) {
+        let total = self.log_count.fetch_add(count, Ordering::Relaxed) + count;
+        if self.max_log_entries > 0 && total > self.max_log_entries {
+            tracing::warn!(
+                total,
+                max_log_entries = self.max_log_entries,
+                "replication log exceeds max_log_entries;                  check that followers are reporting cursors"
+            );
+        }
     }
 
     /// Reads replication log entries strictly after the given cursor.

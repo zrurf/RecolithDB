@@ -503,3 +503,28 @@ backend = "memory"
 
     let _ = fs::remove_dir_all(dir);
 }
+
+#[test]
+fn loads_replication_log_limit() {
+    let dir = temp_dir("repl-log-limit");
+    let config_path = dir.join("recolith.toml");
+    fs::write(
+        &config_path,
+        r#"
+[server]
+listen = "127.0.0.1:7420"
+
+[storage]
+backend = "memory"
+
+[replication]
+max_log_entries = 5000
+"#,
+    )
+    .expect("write config");
+
+    let config = Config::load(&config_path).expect("load config");
+    assert_eq!(config.replication.max_log_entries, 5000);
+
+    let _ = fs::remove_dir_all(dir);
+}

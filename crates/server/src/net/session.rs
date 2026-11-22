@@ -255,6 +255,39 @@ pub(crate) async fn run<B: StorageBackend, S: AsyncRead + AsyncWrite + Unpin + S
         if header.opcode() != opcode::BATCH {
             config.metrics.request(header.opcode());
         }
+        // Catalog write forwarding: followers forward catalog changes to the
+        // leader before local processing, keeping the leader as the single
+        // catalog authority.
+        #[allow(clippy::collapsible_if)]
+        if is_catalog_write_operation(header.opcode()) && config.leader_proxy.is_some() {
+            if let Some(leader) = &config.leader_proxy {
+                let proxy_started = std::time::Instant::now();
+                let mut proxy_client = recolith_client::Client::connect(
+                    recolith_client::ClientConfig::new(leader.clone()),
+                )
+                .await
+                .map_err(|e| {
+                    std::io::Error::new(std::io::ErrorKind::ConnectionRefused, e.to_string())
+                })?;
+                let response_body = proxy_client
+                    .raw_request(header.opcode(), &proxy_body)
+                    .await
+                    .map_err(|e| {
+                        std::io::Error::new(std::io::ErrorKind::ConnectionRefused, e.to_string())
+                    })?;
+                proxy_client
+                    .close()
+                    .await
+                    .map_err(|e| std::io::Error::other(e.to_string()))?;
+                let response_header = FrameHeader::new(header.opcode(), header.request_id());
+                let frame = codec.encode(&response_header, &response_body)?;
+                stream.write_all(&frame).await?;
+                config
+                    .metrics
+                    .observe_latency(header.opcode(), proxy_started.elapsed());
+                continue;
+            }
+        }
         match header.opcode() {
             opcode::PING
             | opcode::DOC_GET
@@ -441,7 +474,20 @@ pub(crate) async fn run<B: StorageBackend, S: AsyncRead + AsyncWrite + Unpin + S
 fn is_write_operation(opcode: u16) -> bool {
     matches!(
         opcode,
-        opcode::DOC_PUT | opcode::DOC_DELETE | opcode::BUCKET_PUT | opcode::BUCKET_DELETE
+        opcode::DOC_PUT
+            | opcode::DOC_DELETE
+            | opcode::BUCKET_PUT
+            | opcode::BUCKET_DELETE
+            | opcode::CATALOG_APPLY
+            | opcode::CATALOG_ALTER
+            | opcode::CATALOG_DROP
+    )
+}
+
+fn is_catalog_write_operation(opcode: u16) -> bool {
+    matches!(
+        opcode,
+        opcode::CATALOG_APPLY | opcode::CATALOG_ALTER | opcode::CATALOG_DROP
     )
 }
 
