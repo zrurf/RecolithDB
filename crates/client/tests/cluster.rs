@@ -309,15 +309,9 @@ async fn routes_operations_to_the_serving_backend() {
             .record
             .is_some()
     );
-    assert!(
-        follower_client
-            .bucket_get(&get)
-            .await
-            .expect("follower read")
-            .record
-            .is_none()
-    );
-    // Wait for the replication worker to deliver the record to server B.
+    // Wait for the replication worker to deliver the record to server B —
+    // an immediate read may already see it when the worker's poll lands
+    // first, so only the eventual arrival is asserted.
     let mut replicated = false;
     for _ in 0..40 {
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;

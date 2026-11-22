@@ -1472,3 +1472,58 @@ async fn lease_quorum_fences_partitioned_leader_in_failover() {
     heartbeat_b.abort();
     heartbeat_c.abort();
 }
+
+#[tokio::test]
+async fn worker_seeds_from_an_empty_leader() {
+    let listener_a = TcpListener::bind("127.0.0.1:0").await.expect("bind a");
+    let listener_b = TcpListener::bind("127.0.0.1:0").await.expect("bind b");
+    let address_a = listener_a.local_addr().expect("address a").to_string();
+    let address_b = listener_b.local_addr().expect("address b").to_string();
+
+    let leader = Arc::new(
+        DocumentStore::new(
+            Arc::new(catalog(&address_a)),
+            Arc::new(MemoryBackend::new()),
+        )
+        .with_local_backend_id(BackendId::new(1)),
+    );
+    let follower = Arc::new(
+        DocumentStore::new(
+            Arc::new(catalog(&address_a)),
+            Arc::new(MemoryBackend::new()),
+        )
+        .with_local_backend_id(BackendId::new(2)),
+    );
+    tokio::spawn(serve(
+        listener_a,
+        ServerConfig::new(address_a.parse().expect("addr a")),
+        Arc::clone(&leader),
+    ));
+    tokio::spawn(serve(
+        listener_b,
+        ServerConfig::new(address_b.parse().expect("addr b")),
+        Arc::clone(&follower),
+    ));
+    // The leader has catalog metadata but no data at all: the seed's first
+    // page carries only the catalog snapshot, the cursor stays at the empty
+    // head, and the worker must not wedge on it.
+    tokio::spawn(run_replication_follower(
+        Arc::clone(&follower),
+        vec![address_a.clone()],
+        None,
+        20,
+        Arc::new(ServerMetrics::new()),
+    ));
+    tokio::time::sleep(Duration::from_millis(200)).await;
+
+    let mut leader_client = Client::connect(ClientConfig::new(address_a.clone()))
+        .await
+        .expect("leader client");
+    leader_client
+        .document_put(&profile_put(1))
+        .await
+        .expect("leader put");
+    wait_for_document(&follower, 1).await;
+
+    leader_client.close().await.expect("close");
+}
