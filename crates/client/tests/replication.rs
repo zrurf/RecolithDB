@@ -441,3 +441,87 @@ async fn write_proxy_forwards_to_leader_through_follower() {
     leader_client.close().await.expect("close");
     follower_client.close().await.expect("close");
 }
+
+#[tokio::test]
+async fn catalog_snapshot_replicates_to_follower() {
+    use recolith_protocol::messages::{CatalogApplyRequest, SchemaDefinition};
+
+    let listener_a = TcpListener::bind("127.0.0.1:0").await.expect("bind a");
+    let listener_b = TcpListener::bind("127.0.0.1:0").await.expect("bind b");
+    let address_a = listener_a.local_addr().expect("address a").to_string();
+    let address_b = listener_b.local_addr().expect("address b").to_string();
+
+    let leader = Arc::new(
+        DocumentStore::new(
+            Arc::new(catalog(&address_a)),
+            Arc::new(MemoryBackend::new()),
+        )
+        .with_local_backend_id(BackendId::new(1)),
+    );
+    let follower = Arc::new(
+        DocumentStore::new(
+            Arc::new(catalog(&address_a)),
+            Arc::new(MemoryBackend::new()),
+        )
+        .with_local_backend_id(BackendId::new(2)),
+    );
+    tokio::spawn(serve(
+        listener_a,
+        ServerConfig::new(address_a.parse().expect("addr a")),
+        Arc::clone(&leader),
+    ));
+    tokio::spawn(serve(
+        listener_b,
+        ServerConfig::new(address_b.parse().expect("addr b")),
+        Arc::clone(&follower),
+    ));
+    tokio::spawn(run_replication_follower(
+        Arc::clone(&follower),
+        address_a.clone(),
+        None,
+        50,
+        Arc::new(ServerMetrics::new()),
+    ));
+
+    // Apply a catalog change (new schema) on the leader.
+    let mut leader_client = Client::connect(ClientConfig::new(address_a.clone()))
+        .await
+        .expect("leader client");
+    let apply = CatalogApplyRequest {
+        meta: None,
+        keyspaces: Vec::new(),
+        schemas: vec![SchemaDefinition {
+            id: 99,
+            version: 1,
+            idl: "record test_schema { test_field: string @1; }".to_owned(),
+        }],
+        buckets: Vec::new(),
+        collections: Vec::new(),
+        indexes: Vec::new(),
+        placements: Vec::new(),
+        replicas: Vec::new(),
+        backends: Vec::new(),
+    };
+    leader_client
+        .apply_catalog(&apply)
+        .await
+        .expect("catalog apply on leader");
+
+    // Wait for the catalog snapshot to replicate to the follower.
+    let mut replicated = false;
+    for _ in 0..40 {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let snapshot = follower.catalog_snapshot().expect("follower snapshot");
+        if snapshot
+            .schemas
+            .schemas
+            .contains_key(&(SchemaId::new(99), SchemaVersion::new(1)))
+        {
+            replicated = true;
+            break;
+        }
+    }
+    assert!(replicated, "catalog snapshot never replicated to follower");
+
+    leader_client.close().await.expect("close");
+}
