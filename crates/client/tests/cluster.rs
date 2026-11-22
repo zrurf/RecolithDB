@@ -357,6 +357,25 @@ async fn routes_operations_to_the_serving_backend() {
         .await
         .expect("leader document read");
     assert_eq!(document.fragments.len(), 1);
+    // Follower-routed document reads may reach server B before it has
+    // applied the write; wait for the replication to land first.
+    for _ in 0..40 {
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        let replicated_document = follower_client
+            .document_get(&DocumentGetRequest {
+                meta: None,
+                collection_id: 1,
+                partition: 0,
+                document_key: document_key(1),
+                fragments: vec![1],
+                projection: Vec::new(),
+            })
+            .await
+            .expect("follower document read");
+        if replicated_document.fragments.len() == 1 {
+            break;
+        }
+    }
     let routed_document = cluster
         .document_get(&DocumentGetRequest {
             meta: None,
@@ -418,4 +437,128 @@ async fn routes_operations_to_the_serving_backend() {
     cluster.close().await.expect("close cluster");
     leader_client.close().await.expect("close leader");
     follower_client.close().await.expect("close follower");
+}
+
+#[tokio::test]
+async fn stale_follower_reads_fall_back_to_the_leader() {
+    let listener_a = TcpListener::bind("127.0.0.1:0").await.expect("bind a");
+    let listener_b = TcpListener::bind("127.0.0.1:0").await.expect("bind b");
+    let address_a = listener_a.local_addr().expect("address a").to_string();
+    let address_b = listener_b.local_addr().expect("address b").to_string();
+
+    let leader_store = DocumentStore::new(
+        Arc::new(catalog(&[(1, address_a.clone()), (2, address_b.clone())])),
+        Arc::new(MemoryBackend::new()),
+    )
+    .with_local_backend_id(BackendId::new(1));
+    let follower_store = Arc::new(
+        DocumentStore::new(
+            Arc::new(catalog(&[(1, address_a.clone()), (2, address_b.clone())])),
+            Arc::new(MemoryBackend::new()),
+        )
+        .with_local_backend_id(BackendId::new(2))
+        .with_read_staleness(std::time::Duration::from_millis(300)),
+    );
+    tokio::spawn(serve(
+        listener_a,
+        ServerConfig::new(address_a.parse().expect("addr a")),
+        Arc::new(leader_store),
+    ));
+    tokio::spawn(serve(
+        listener_b,
+        ServerConfig::new(address_b.parse().expect("addr b")),
+        Arc::clone(&follower_store),
+    ));
+    let worker = tokio::spawn(recolith_server::run_replication_follower(
+        Arc::clone(&follower_store),
+        vec![address_a.clone()],
+        None,
+        20,
+        Arc::new(recolith_server::ServerMetrics::new()),
+    ));
+
+    let mut cluster =
+        ClusterClient::connect(ClientConfig::new(address_b.clone()), address_b.clone())
+            .await
+            .expect("cluster connect");
+    cluster.set_read_preference(recolith_client::ReadPreference::FollowersAllowed);
+
+    let put = BucketPutRequest {
+        meta: None,
+        id: Some(BucketRecordId {
+            bucket_id: 0,
+            partition: 0,
+            fragment_id: 1,
+            document_key: b"k1".to_vec(),
+            subkey: Vec::new(),
+            keyspace: Some("game".to_owned()),
+            bucket_name: Some("replicated".to_owned()),
+        }),
+        fields: vec![
+            FieldValue {
+                field_id: 1,
+                value: Some(Value {
+                    kind: Some(value::Kind::StringValue("hello".to_owned())),
+                }),
+            },
+            FieldValue {
+                field_id: 2,
+                value: Some(Value {
+                    kind: Some(value::Kind::U32Value(10)),
+                }),
+            },
+        ],
+        if_match: None,
+    };
+    cluster.bucket_put(&put).await.expect("routed bucket put");
+
+    // Wait for the follower to catch up, then confirm follower routing
+    // serves the read.
+    let get = BucketGetRequest {
+        meta: None,
+        id: Some(bucket_record(1, 1, b"k1")),
+    };
+    let mut replicated = false;
+    for _ in 0..40 {
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        if follower_store
+            .bucket_get(
+                BucketId::new(1),
+                recolith_common::PartitionId::new(0),
+                FragmentId::new(1),
+                b"k1",
+                b"",
+            )
+            .expect("follower store read")
+            .is_some()
+        {
+            replicated = true;
+            break;
+        }
+    }
+    assert!(replicated, "replication never reached the follower");
+    assert!(
+        cluster
+            .bucket_get(&get)
+            .await
+            .expect("follower read")
+            .record
+            .is_some()
+    );
+
+    // Stop the worker: the follower's freshness ages out past the bound and
+    // its reads start returning READ_STALE, which the cluster client falls
+    // back to the leader on.
+    worker.abort();
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    let response = cluster
+        .bucket_get(&get)
+        .await
+        .expect("read falls back to the leader");
+    assert!(
+        response.record.is_some(),
+        "the leader must serve the read after the follower went stale"
+    );
+
+    cluster.close().await.expect("close");
 }

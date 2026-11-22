@@ -10,18 +10,24 @@
 //! replication exists.
 
 use std::collections::BTreeMap;
+use std::time::{Duration, Instant};
 
 use recolith_protocol::messages::{
     BucketDeleteRequest, BucketDeleteResponse, BucketGetRequest, BucketGetResponse,
     BucketPutRequest, BucketPutResponse, BucketRecordId, BucketScanRequest, BucketScanResponse,
     ClusterBucket, ClusterRequest, ClusterResponse, CollectionMetadata, DescribeCollectionRequest,
     DocumentDeleteRequest, DocumentDeleteResponse, DocumentGetRequest, DocumentGetResponse,
-    DocumentPutRequest, DocumentPutResponse, describe_collection_request,
+    DocumentPutRequest, DocumentPutResponse, describe_collection_request, status,
 };
 
 use crate::config::ClientConfig;
 use crate::connection::Client;
 use crate::error::ClientError;
+
+/// How long a follower that answered `READ_STALE` is skipped when routing
+/// follower reads, so hot reads do not pay the fallback round trip on every
+/// request while the follower catches up.
+const STALE_FOLLOWER_PENALTY: Duration = Duration::from_secs(1);
 
 /// Where read operations are routed.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -30,8 +36,9 @@ pub enum ReadPreference {
     /// recent committed data.
     #[default]
     LeaderOnly,
-    /// Read from a follower when one is connected; falls back to the leader.
-    /// Followers serve replicated data and may lag the leader.
+    /// Read from a follower when one is connected; falls back to the leader
+    /// when the follower rejects the read as too stale. Followers serve
+    /// replicated data and may lag the leader.
     FollowersAllowed,
 }
 
@@ -52,6 +59,7 @@ pub struct ClusterClient {
     topology: ClusterResponse,
     collections: BTreeMap<u64, CollectionMetadata>,
     read_preference: ReadPreference,
+    stale_followers: BTreeMap<u64, Instant>,
 }
 
 impl ClusterClient {
@@ -91,6 +99,7 @@ impl ClusterClient {
             topology,
             collections: BTreeMap::new(),
             read_preference: ReadPreference::default(),
+            stale_followers: BTreeMap::new(),
         })
     }
 
@@ -171,6 +180,9 @@ impl ClusterClient {
 
     /// Reads one bucket record through the routing layer.
     ///
+    /// Follower reads that the backend rejects with `READ_STALE` fall back
+    /// to the leader and penalize the follower for a short routing window.
+    ///
     /// # Errors
     ///
     /// Returns [`ClientError`] when the exchange fails or the target backend
@@ -179,9 +191,20 @@ impl ClusterClient {
         &mut self,
         request: &BucketGetRequest,
     ) -> Result<BucketGetResponse, ClientError> {
-        let target = self.bucket_target(request.id.as_ref(), 0, true);
-        let client = self.connection(target)?;
-        client.bucket_get(request).await
+        let (target, follower_read) = self.bucket_read_target(request.id.as_ref(), 0);
+        match self.connection(target)?.bucket_get(request).await {
+            Ok(response) => Ok(response),
+            Err(ClientError::Server {
+                status: status::READ_STALE,
+                ..
+            }) if follower_read => {
+                self.penalize_follower(target);
+                let leader = self.bucket_leader(request.id.as_ref(), 0);
+                let client = self.connection(leader)?;
+                client.bucket_get(request).await
+            }
+            Err(error) => Err(error),
+        }
     }
 
     /// Writes one bucket record through the routing layer.
@@ -194,7 +217,7 @@ impl ClusterClient {
         &mut self,
         request: &BucketPutRequest,
     ) -> Result<BucketPutResponse, ClientError> {
-        let target = self.bucket_target(request.id.as_ref(), 0, false);
+        let target = self.bucket_leader(request.id.as_ref(), 0);
         let client = self.connection(target)?;
         client.bucket_put(request).await
     }
@@ -209,12 +232,15 @@ impl ClusterClient {
         &mut self,
         request: &BucketDeleteRequest,
     ) -> Result<BucketDeleteResponse, ClientError> {
-        let target = self.bucket_target(request.id.as_ref(), 0, false);
+        let target = self.bucket_leader(request.id.as_ref(), 0);
         let client = self.connection(target)?;
         client.bucket_delete(request).await
     }
 
     /// Scans one bucket partition through the routing layer.
+    ///
+    /// Follower reads that the backend rejects with `READ_STALE` fall back
+    /// to the leader and penalize the follower for a short routing window.
     ///
     /// # Errors
     ///
@@ -224,12 +250,27 @@ impl ClusterClient {
         &mut self,
         request: &BucketScanRequest,
     ) -> Result<BucketScanResponse, ClientError> {
-        let target = self.bucket_target(None, request.bucket_id, true);
-        let client = self.connection(target)?;
-        client.bucket_scan(request).await
+        let (target, follower_read) = self.bucket_read_target(None, request.bucket_id);
+        match self.connection(target)?.bucket_scan(request).await {
+            Ok(response) => Ok(response),
+            Err(ClientError::Server {
+                status: status::READ_STALE,
+                ..
+            }) if follower_read => {
+                self.penalize_follower(target);
+                let leader = self.bucket_leader(None, request.bucket_id);
+                let client = self.connection(leader)?;
+                client.bucket_scan(request).await
+            }
+            Err(error) => Err(error),
+        }
     }
 
     /// Reads a document through the routing layer.
+    ///
+    /// With `FollowersAllowed` the read routes to a connected follower of
+    /// the collection's serving bucket; a `READ_STALE` rejection falls back
+    /// to the leader and penalizes the follower for a short routing window.
     ///
     /// # Errors
     ///
@@ -239,9 +280,20 @@ impl ClusterClient {
         &mut self,
         request: &DocumentGetRequest,
     ) -> Result<DocumentGetResponse, ClientError> {
-        let target = self.collection_leader(request.collection_id).await?;
-        let client = self.connection(target)?;
-        client.document_get(request).await
+        let (target, follower_read) = self.collection_read_target(request.collection_id).await?;
+        match self.connection(target)?.document_get(request).await {
+            Ok(response) => Ok(response),
+            Err(ClientError::Server {
+                status: status::READ_STALE,
+                ..
+            }) if follower_read => {
+                self.penalize_follower(target);
+                let leader = self.collection_leader(request.collection_id).await?;
+                let client = self.connection(leader)?;
+                client.document_get(request).await
+            }
+            Err(error) => Err(error),
+        }
     }
 
     /// Writes a document through the routing layer.
@@ -280,12 +332,14 @@ impl ClusterClient {
         })
     }
 
-    /// Resolves the backend that accepts writes for the bucket referenced by
-    /// `id` (by identifier or keyspace-qualified name). Unresolvable and
-    /// unplaced buckets route to the local backend so the server owns the
-    /// error.
-    fn bucket_target(&self, id: Option<&BucketRecordId>, bucket_id: u64, read: bool) -> u64 {
-        let local = self.topology.local_backend_id;
+    /// Resolves the serving view for the bucket referenced by `id` (by
+    /// identifier or keyspace-qualified name). Unknown and ambiguous names
+    /// resolve to `None` so the server owns the not-found error.
+    fn bucket_serving(
+        &self,
+        id: Option<&BucketRecordId>,
+        bucket_id: u64,
+    ) -> Option<&ClusterBucket> {
         let (bucket_id, keyspace, name) = match id {
             Some(id) if id.bucket_id != 0 => (id.bucket_id, None, None),
             Some(id) => (
@@ -295,52 +349,112 @@ impl ClusterClient {
             ),
             None => (bucket_id, None, None),
         };
-        let serving = if bucket_id != 0 {
-            self.topology
-                .buckets
-                .iter()
-                .find(|bucket| bucket.bucket_id == bucket_id)
-        } else if let Some(name) = name.filter(|name| !name.is_empty()) {
-            let matches: Vec<&ClusterBucket> = self
+        if bucket_id != 0 {
+            return self
                 .topology
                 .buckets
                 .iter()
-                .filter(|bucket| bucket.name == name)
-                .filter(|bucket| {
-                    keyspace
-                        .is_none_or(|keyspace| keyspace.is_empty() || bucket.keyspace == keyspace)
-                })
-                .collect();
-            if matches.len() == 1 {
-                Some(matches[0])
-            } else {
-                // Unknown and ambiguous names route to the local backend so
-                // the server owns the not-found error.
-                None
-            }
+                .find(|bucket| bucket.bucket_id == bucket_id);
+        }
+        let name = name.filter(|name| !name.is_empty())?;
+        let matches: Vec<&ClusterBucket> = self
+            .topology
+            .buckets
+            .iter()
+            .filter(|bucket| bucket.name == name)
+            .filter(|bucket| {
+                keyspace.is_none_or(|keyspace| keyspace.is_empty() || bucket.keyspace == keyspace)
+            })
+            .collect();
+        if matches.len() == 1 {
+            Some(matches[0])
         } else {
             None
-        };
-        let Some(serving) = serving else {
+        }
+    }
+
+    /// Resolves the backend that accepts writes for the bucket referenced by
+    /// `id`. Unresolvable and unplaced buckets route to the local backend so
+    /// the server owns the error.
+    fn bucket_leader(&self, id: Option<&BucketRecordId>, bucket_id: u64) -> u64 {
+        let local = self.topology.local_backend_id;
+        let Some(serving) = self.bucket_serving(id, bucket_id) else {
             return local;
         };
         if serving.unplaced {
-            return local;
+            local
+        } else {
+            serving.leader
         }
-        if read
-            && self.read_preference == ReadPreference::FollowersAllowed
-            && !serving.followers.is_empty()
-        {
-            // Prefer a follower that is connected; fall back to the leader.
-            if let Some(follower) = serving
-                .followers
-                .iter()
-                .find(|follower| self.connections.contains_key(follower))
-            {
-                return *follower;
+    }
+
+    /// Resolves where a bucket read routes: a connected follower when
+    /// follower reads are allowed, otherwise the leader. Followers that
+    /// recently answered `READ_STALE` are skipped. Returns the target and
+    /// whether it is a follower.
+    fn bucket_read_target(&mut self, id: Option<&BucketRecordId>, bucket_id: u64) -> (u64, bool) {
+        let local = self.topology.local_backend_id;
+        let Some(serving) = self.bucket_serving(id, bucket_id) else {
+            return (local, false);
+        };
+        let leader = serving.leader;
+        let unplaced = serving.unplaced;
+        let followers = serving.followers.clone();
+        if unplaced {
+            return (local, false);
+        }
+        if self.read_preference == ReadPreference::FollowersAllowed {
+            let now = Instant::now();
+            self.stale_followers.retain(|_, until| *until > now);
+            if let Some(follower) = followers.iter().find(|follower| {
+                self.connections.contains_key(follower)
+                    && !self.stale_followers.contains_key(follower)
+            }) {
+                return (*follower, true);
             }
         }
-        serving.leader
+        (leader, false)
+    }
+
+    /// Skips a follower for the routing penalty window after a `READ_STALE`
+    /// rejection.
+    fn penalize_follower(&mut self, backend: u64) {
+        self.stale_followers
+            .insert(backend, Instant::now() + STALE_FOLLOWER_PENALTY);
+    }
+
+    /// Resolves where a collection read routes: a connected follower of the
+    /// collection's serving bucket when follower reads are allowed,
+    /// otherwise the leader. Returns the target and whether it is a
+    /// follower.
+    async fn collection_read_target(
+        &mut self,
+        collection_id: u64,
+    ) -> Result<(u64, bool), ClientError> {
+        let leader = self.collection_leader(collection_id).await?;
+        if self.read_preference != ReadPreference::FollowersAllowed {
+            return Ok((leader, false));
+        }
+        // Replication streams every node's full data, so any follower of a
+        // bucket served by this leader holds the whole collection.
+        let Some(bucket) = self
+            .topology
+            .buckets
+            .iter()
+            .find(|bucket| bucket.leader == leader && !bucket.unplaced)
+        else {
+            return Ok((leader, false));
+        };
+        let followers = bucket.followers.clone();
+        let now = Instant::now();
+        self.stale_followers.retain(|_, until| *until > now);
+        if let Some(follower) = followers.iter().find(|follower| {
+            self.connections.contains_key(follower) && !self.stale_followers.contains_key(follower)
+        }) {
+            return Ok((*follower, true));
+        }
+
+        Ok((leader, false))
     }
 
     /// Resolves the leader for a collection by describing it once and caching
