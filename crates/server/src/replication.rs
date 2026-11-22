@@ -159,6 +159,9 @@ pub async fn run_replication_follower<B: StorageBackend>(
                 }
                 let client = connection.as_mut().expect("connected above");
                 let mut seed_after = Vec::new();
+                // Record the leader's head from the first seed response so
+                // the post-seed cursor includes writes made during seeding.
+                let mut seed_start_head: Option<u64> = None;
                 loop {
                     let seed_request = ReplicationFetchRequest {
                         meta: None,
@@ -170,6 +173,9 @@ pub async fn run_replication_follower<B: StorageBackend>(
                     };
                     match client.replication_fetch(&seed_request).await {
                         Ok(response) => {
+                            if seed_start_head.is_none() {
+                                seed_start_head = Some(response.latest_commit_ts);
+                            }
                             if response.entries.is_empty() && response.seed_complete {
                                 break;
                             }
@@ -209,19 +215,12 @@ pub async fn run_replication_follower<B: StorageBackend>(
                         }
                     }
                 }
-                // After seeding, set cursor to the leader's head and resume
-                // normal incremental replication.
-                let (head_ts, head_seq) = match store.replication_head() {
-                    Ok(head) => head,
-                    Err(error) => {
-                        metrics.replication_error();
-                        tracing::warn!(%error, "post-seed head read failed");
-                        continue;
-                    }
-                };
-                store
-                    .set_replication_cursor(head_ts, head_seq)
-                    .unwrap_or(());
+                // After seeding, set cursor to the leader's head at seed
+                // START so the next incremental fetch picks up writes made
+                // during the seed (the seed data already reflects them, but
+                // re-applying is harmless since log entries are ordered).
+                let cursor_ts = seed_start_head.unwrap_or(0);
+                store.set_replication_cursor(cursor_ts, 0).unwrap_or(());
                 failures = 0;
                 tracing::info!("seed mode complete; resuming normal replication");
             }
