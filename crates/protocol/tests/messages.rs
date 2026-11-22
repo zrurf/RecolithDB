@@ -586,6 +586,8 @@ fn roundtrips_replication_fetch_messages() {
         since_commit_ts: 4,
         since_sequence: 1,
         limit: 500,
+        seed: false,
+        seed_after: Vec::new(),
     };
     let encoded = request.encode_to_vec();
     let decoded = ReplicationFetchRequest::decode(encoded.as_slice()).expect("decode request");
@@ -611,6 +613,7 @@ fn roundtrips_replication_fetch_messages() {
         }],
         latest_commit_ts: 5,
         latest_sequence: 2,
+        seed_complete: false,
     };
     let encoded = response.encode_to_vec();
     let decoded = ReplicationFetchResponse::decode(encoded.as_slice()).expect("decode response");

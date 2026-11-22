@@ -685,3 +685,65 @@ fn replication_head_reports_compaction_point_after_full_prune() {
 }
 
 const REPLICATION_LOG_PREFIX_TEST: &[u8] = b"\0recolith/repllog/";
+
+#[test]
+fn replication_seed_entries_covers_all_data() {
+    let leader = DocumentStore::new(Arc::new(catalog()), Arc::new(MemoryBackend::new()));
+    write_document(&leader, 1, "alex");
+    write_document(&leader, 2, "bob");
+
+    let mut data = recolith_storage::RecordData::new();
+    data.insert(FieldId::new(1), Value::String("event".to_owned()));
+    data.insert(FieldId::new(2), Value::U32(1));
+    leader
+        .bucket_put(
+            BucketId::new(2),
+            PartitionId::new(0),
+            FragmentId::new(2),
+            b"k1",
+            b"s1",
+            &data,
+            None,
+        )
+        .expect("bucket put");
+
+    // Seed all data in one batch.
+    let (seed_entries, last_key, has_more) =
+        leader.replication_seed_entries(&[], 1000).expect("seed");
+    assert!(!has_more, "all data fits in one batch");
+    assert_eq!(seed_entries.len(), 3, "2 doc fragments + 1 bucket record");
+    assert!(!last_key.is_empty());
+
+    // A fresh follower applies the seed entries and serves the data.
+    let follower = DocumentStore::new(Arc::new(catalog()), Arc::new(MemoryBackend::new()));
+    let stats = follower.replicate_apply(&seed_entries).expect("apply");
+    assert_eq!(stats.puts, 3);
+
+    // The follower can read the seeded data.
+    let record = follower
+        .bucket_get(
+            BucketId::new(1),
+            PartitionId::new(0),
+            FragmentId::new(1),
+            &document_key(1),
+            b"",
+        )
+        .expect("follower read")
+        .expect("record");
+    assert_eq!(
+        record.data().get(FieldId::new(1)),
+        Some(&Value::String("alex".to_owned()))
+    );
+
+    // Seed pagination: limit=2 returns 2 entries and has_more=true.
+    let (batch1, last_key1, more1) = leader
+        .replication_seed_entries(&[], 2)
+        .expect("seed page 1");
+    assert_eq!(batch1.len(), 2);
+    assert!(more1);
+    let (batch2, _, more2) = leader
+        .replication_seed_entries(&last_key1, 2)
+        .expect("seed page 2");
+    assert_eq!(batch2.len(), 1);
+    assert!(!more2);
+}

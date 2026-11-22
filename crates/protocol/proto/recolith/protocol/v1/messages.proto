@@ -539,6 +539,8 @@ message ReplicationFetchRequest {
   uint64 since_commit_ts = 2;
   uint32 since_sequence = 3;
   uint32 limit = 4;
+  bool seed = 5;
+  bytes seed_after = 6;
 }
 
 message ReplicationFetchResponse {
@@ -546,6 +548,7 @@ message ReplicationFetchResponse {
   repeated ReplicationEntry entries = 2;
   uint64 latest_commit_ts = 3;
   uint32 latest_sequence = 4;
+  bool seed_complete = 5;
 }
 
 message ReplicationReportRequest {

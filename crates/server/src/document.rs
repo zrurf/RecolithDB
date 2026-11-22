@@ -2264,6 +2264,96 @@ impl<B: StorageBackend> DocumentStore<B> {
         ))
     }
 
+    /// Generates replication entries from the leader's current data for
+    /// seeding a fresh follower.
+    ///
+    /// Scans all data records after `after_key` (a raw storage key) and
+    /// produces one put entry per record. Returns the entries, the last
+    /// processed storage key, and whether more data remains.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DocumentError`] for backend failures.
+    pub fn replication_seed_entries(
+        &self,
+        after_key: &[u8],
+        limit: usize,
+    ) -> Result<(Vec<ReplicationEntry>, Vec<u8>, bool), DocumentError> {
+        if limit == 0 {
+            return Ok((Vec::new(), after_key.to_vec(), false));
+        }
+        let _gate = self.read_guard()?;
+        let snapshot = self.catalog().snapshot()?;
+        let storage = self.backend.snapshot()?;
+        let start = if after_key.is_empty() {
+            Bound::Unbounded
+        } else {
+            Bound::Excluded(after_key.to_vec())
+        };
+        let entries = storage.scan(
+            &KeyRange::new(start, Bound::Unbounded),
+            ScanOptions {
+                limit: Some(limit + 1),
+                reverse: false,
+            },
+        )?;
+
+        let mut result = Vec::new();
+        let mut last_key = after_key.to_vec();
+        let mut has_more = false;
+
+        for (key, value) in entries {
+            if result.len() >= limit {
+                has_more = true;
+                break;
+            }
+            let Ok(decoded) = decode_record_key(&key) else {
+                last_key = key;
+                continue;
+            };
+            let Some(bucket) = snapshot.buckets.get(&decoded.head().bucket()) else {
+                last_key = key;
+                continue;
+            };
+            let Some(schema) = snapshot
+                .schemas
+                .schemas
+                .get(&(bucket.schema_id(), bucket.schema_version()))
+            else {
+                last_key = key;
+                continue;
+            };
+            let Ok(record) = decode_record(&value) else {
+                last_key = key;
+                continue;
+            };
+            let Ok(record_schema) = record_schema(&snapshot, schema, record.header()) else {
+                last_key = key;
+                continue;
+            };
+
+            result.push(ReplicationEntry {
+                commit_ts: record.header().commit_ts().get(),
+                sequence: 0,
+                bucket_id: decoded.head().bucket().get(),
+                partition: decoded.head().partition().get(),
+                fragment_id: decoded.fragment().get(),
+                document_key: decoded.document_key().to_vec(),
+                subkey: decoded.subkey().to_vec(),
+                deleted: false,
+                schema_id: record_schema.id().get(),
+                schema_version: record_schema.version().get(),
+                payload: record.payload().to_vec(),
+                ttl_seconds: 0,
+                collection_id: 0,
+                catalog: false,
+            });
+            last_key = key;
+        }
+
+        Ok((result, last_key, has_more))
+    }
+
     /// Records a follower's applied cursor and prunes log entries that every
     /// reporting follower has consumed.
     ///
@@ -2640,6 +2730,19 @@ impl<B: StorageBackend> DocumentStore<B> {
             .map_err(|_| ApplySkip::Transient(lock_error()))? = Arc::new(catalog);
 
         Ok(())
+    }
+
+    /// Persists the replication cursor (used by the follower after seeding).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DocumentError`] for backend failures.
+    pub fn set_replication_cursor(
+        &self,
+        commit_ts: u64,
+        sequence: u16,
+    ) -> Result<(), DocumentError> {
+        self.store_replication_cursor(commit_ts, sequence)
     }
 
     fn store_replication_cursor(&self, commit_ts: u64, sequence: u16) -> Result<(), DocumentError> {

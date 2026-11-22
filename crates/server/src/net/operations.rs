@@ -500,6 +500,24 @@ pub(crate) fn replication_fetch<B: StorageBackend>(
 ) -> Result<OperationResponse, OperationError> {
     check_meta(store, request.meta.as_ref())?;
     require_admin(principal, "*", "*")?;
+    if request.seed {
+        let (seed_entries, _last_key, has_more) = store
+            .replication_seed_entries(&request.seed_after, request.limit as usize)
+            .map_err(map_document)?;
+        let (head_ts, head_seq) = store.replication_head().map_err(map_document)?;
+        let response = ReplicationFetchResponse {
+            leader_generation: store.catalog_generation().get(),
+            entries: seed_entries,
+            latest_commit_ts: head_ts,
+            latest_sequence: u32::from(head_seq),
+            seed_complete: !has_more,
+        };
+        return Ok(OperationResponse {
+            opcode: opcode::REPLICATE_FETCH,
+            payload: response.encode_to_vec(),
+            diagnostics: diagnostics(request.meta.as_ref()),
+        });
+    }
     let entries = store
         .replication_entries(
             request.since_commit_ts,
@@ -513,6 +531,7 @@ pub(crate) fn replication_fetch<B: StorageBackend>(
         entries,
         latest_commit_ts,
         latest_sequence: u32::from(latest_sequence),
+        seed_complete: false,
     };
 
     Ok(OperationResponse {

@@ -85,6 +85,8 @@ pub async fn run_replication_follower<B: StorageBackend>(
             since_commit_ts,
             since_sequence: u32::from(since_sequence_u16),
             limit: 500,
+            seed: false,
+            seed_after: Vec::new(),
         };
         match client.replication_fetch(&request).await {
             Ok(response) => {
@@ -133,20 +135,95 @@ pub async fn run_replication_follower<B: StorageBackend>(
                 failures = 0;
             }
             Err(
-                error @ ClientError::Server {
+                _error @ ClientError::Server {
                     status: recolith_protocol::messages::status::MISSED_DATA,
                     ..
                 },
             ) => {
-                metrics.replication_error();
-                tracing::error!(
-                    %error,
-                    "replication data was compacted before this follower's cursor;                      stop the follower, re-seed it from a backup, then restart"
-                );
-                if let Some(mut closed) = connection.take() {
-                    let _ = closed.close().await;
+                // The leader's log was compacted past this follower's cursor.
+                // Switch to seed mode: fetch the leader's full data as
+                // replication entries and apply them, then resume normal
+                // incremental replication from the leader's head.
+                tracing::info!("entering seed mode: leader log compacted past cursor");
+                if connection.is_none() {
+                    let mut config = recolith_client::ClientConfig::new(leader.clone());
+                    config.auth_token = auth_token.clone();
+                    match recolith_client::Client::connect(config).await {
+                        Ok(client) => connection = Some(client),
+                        Err(connect_error) => {
+                            metrics.replication_error();
+                            tracing::warn!(%connect_error, "seed connect failed");
+                            continue;
+                        }
+                    }
                 }
-                return;
+                let client = connection.as_mut().expect("connected above");
+                let mut seed_after = Vec::new();
+                loop {
+                    let seed_request = ReplicationFetchRequest {
+                        meta: None,
+                        since_commit_ts: 0,
+                        since_sequence: 0,
+                        limit: 500,
+                        seed: true,
+                        seed_after: seed_after.clone(),
+                    };
+                    match client.replication_fetch(&seed_request).await {
+                        Ok(response) => {
+                            if response.entries.is_empty() && response.seed_complete {
+                                break;
+                            }
+                            match store.replicate_apply(&response.entries) {
+                                Ok(stats) => {
+                                    metrics.replication_applied(stats.puts + stats.deletes);
+                                }
+                                Err(apply_error) => {
+                                    metrics.replication_error();
+                                    tracing::warn!(
+                                        %apply_error,
+                                        "seed apply failed"
+                                    );
+                                    break;
+                                }
+                            }
+                            if let Some(last) = response.entries.last() {
+                                seed_after = recolith_storage::encode_record_key(
+                                    recolith_common::BucketId::new(last.bucket_id),
+                                    recolith_common::PartitionId::new(last.partition),
+                                    &last.document_key,
+                                    recolith_common::FragmentId::new(last.fragment_id),
+                                    &last.subkey,
+                                );
+                            }
+                            if response.seed_complete {
+                                break;
+                            }
+                        }
+                        Err(fetch_error) => {
+                            metrics.replication_error();
+                            tracing::warn!(%fetch_error, "seed fetch failed");
+                            if let Some(mut closed) = connection.take() {
+                                let _ = closed.close().await;
+                            }
+                            break;
+                        }
+                    }
+                }
+                // After seeding, set cursor to the leader's head and resume
+                // normal incremental replication.
+                let (head_ts, head_seq) = match store.replication_head() {
+                    Ok(head) => head,
+                    Err(error) => {
+                        metrics.replication_error();
+                        tracing::warn!(%error, "post-seed head read failed");
+                        continue;
+                    }
+                };
+                store
+                    .set_replication_cursor(head_ts, head_seq)
+                    .unwrap_or(());
+                failures = 0;
+                tracing::info!("seed mode complete; resuming normal replication");
             }
             Err(error) => {
                 metrics.replication_error();
