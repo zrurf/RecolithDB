@@ -5,6 +5,7 @@ pub mod backup;
 pub mod bootstrap;
 pub mod config;
 pub mod document;
+pub mod lease;
 pub mod metrics;
 pub mod migration;
 pub mod net;
@@ -26,6 +27,7 @@ pub use document::{
     BucketRecordData, CounterChange, DocumentError, DocumentStore, DocumentWrite,
     FragmentWriteRequest, Idempotency, ReconcileStats, ReplicationApplyStats, TtlSweep,
 };
+pub use lease::{run_lease_heartbeat, run_lease_monitor};
 pub use metrics::{MetricsSnapshot, ServerMetrics};
 pub use migration::{
     FieldMapping, MigrationConversion, MigrationError, MigrationSource, SchemaMigration,

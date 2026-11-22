@@ -237,6 +237,23 @@ pub struct ReplicationSettings {
     /// investigate why followers are not reporting cursors.
     #[serde(default = "default_max_log_entries")]
     pub max_log_entries: u64,
+    /// Interval in seconds between leader lease heartbeats. Zero disables.
+    #[serde(default = "default_lease_interval_secs")]
+    pub lease_interval_secs: u64,
+    /// How long a leader lease remains valid without renewal.
+    #[serde(default = "default_lease_ttl_secs")]
+    pub lease_ttl_secs: u64,
+    /// Whether followers auto-promote when the leader lease expires.
+    #[serde(default)]
+    pub auto_promote: bool,
+}
+
+fn default_lease_interval_secs() -> u64 {
+    5
+}
+
+fn default_lease_ttl_secs() -> u64 {
+    15
 }
 
 fn default_max_log_entries() -> u64 {
@@ -249,6 +266,9 @@ impl Default for ReplicationSettings {
             leader: None,
             poll_interval_ms: default_replication_poll_ms(),
             max_log_entries: default_max_log_entries(),
+            lease_interval_secs: default_lease_interval_secs(),
+            lease_ttl_secs: default_lease_ttl_secs(),
+            auto_promote: false,
         }
     }
 }

@@ -10,7 +10,8 @@ use recolith_common::BackendId;
 use recolith_server::{
     BootstrapError, Config, ConfigError, DocumentStore, MetricsSnapshot, ServerConfig,
     ServerMetrics, StorageSettings, WorkflowExecution, load_bootstrap, migration_in_progress,
-    run_auto_backups, run_replication_follower, run_ttl_reaper, serve_with_shutdown,
+    run_auto_backups, run_lease_heartbeat, run_lease_monitor, run_replication_follower,
+    run_ttl_reaper, serve_with_shutdown,
 };
 use thiserror::Error;
 use tokio::net::TcpListener;
@@ -157,6 +158,18 @@ async fn run_backend<B: StorageBackend>(
         config.ttl.batch_size,
         Arc::clone(&metrics),
     ));
+    let lease_heartbeat = tokio::spawn(run_lease_heartbeat(
+        Arc::clone(&store),
+        config.replication.lease_interval_secs,
+        config.replication.lease_ttl_secs,
+        Arc::clone(&metrics),
+    ));
+    let lease_monitor = tokio::spawn(run_lease_monitor(
+        Arc::clone(&store),
+        config.replication.lease_interval_secs,
+        config.replication.auto_promote,
+        Arc::clone(&metrics),
+    ));
     let mut replication_follower = None;
     if let Some(leader) = &config.replication.leader {
         replication_follower = Some(tokio::spawn(run_replication_follower(
@@ -203,6 +216,8 @@ async fn run_backend<B: StorageBackend>(
     if let Some(follower) = replication_follower {
         follower.abort();
     }
+    lease_heartbeat.abort();
+    lease_monitor.abort();
 
     log_metrics(&metrics.snapshot());
     result?;
