@@ -2178,11 +2178,17 @@ impl<B: StorageBackend> DocumentStore<B> {
                 reverse: true,
             },
         )?;
-        let Some((key, _)) = entries.last() else {
-            return Ok((0, 0));
-        };
+        if let Some((key, _)) = entries.last() {
+            return Ok(replication_log_position(key));
+        }
+        // The log is empty: if compaction has occurred, the compaction point
+        // is the last known position (not the origin).
+        let compacted = self.compacted_through.lock().map_err(|_| lock_error())?;
+        if let Some((ts, seq)) = *compacted {
+            return Ok((ts, seq));
+        }
 
-        Ok(replication_log_position(key))
+        Ok((0, 0))
     }
 
     /// Reads replication log entries strictly after the given cursor.

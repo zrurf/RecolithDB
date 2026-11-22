@@ -1,5 +1,6 @@
 use std::sync::Arc;
 
+use recolith_backend::{KeyRange, ScanOptions, Snapshot, StorageBackend, Transaction, TxnOptions};
 use recolith_backend_memory::MemoryBackend;
 use recolith_catalog::Catalog;
 use recolith_common::{
@@ -12,6 +13,7 @@ use recolith_model::{
 };
 use recolith_schema::{Field, RecordSchema, Type};
 use recolith_storage::{Value, encode_document_key};
+use std::ops::Bound;
 
 use recolith_server::{DocumentError, DocumentStore, DocumentWrite, FragmentWriteRequest};
 
@@ -641,3 +643,45 @@ fn missed_data_rejected_on_fetch_and_report() {
     assert_eq!(page.len(), 2);
     assert_eq!(page[0].document_key, document_key(2));
 }
+
+#[test]
+fn replication_head_reports_compaction_point_after_full_prune() {
+    let backend = Arc::new(MemoryBackend::new());
+    let store = DocumentStore::new(Arc::new(catalog()), backend.clone());
+    write_document(&store, 1, "alex");
+    write_document(&store, 2, "bob");
+
+    let entries = store.replication_entries(0, 0, 100).expect("entries");
+    let last = entries.last().expect("entries");
+    let cursor = (last.commit_ts, last.sequence as u16);
+
+    // Report at the last entry → compaction prunes everything below.
+    store
+        .replication_report(1, cursor.0, cursor.1)
+        .expect("report");
+
+    // Manually remove ALL remaining log entries (simulating a follower
+    // that has caught up to the head, allowing full compaction).
+    let snapshot = backend.snapshot().expect("snapshot");
+    let end = KeyRange::prefix(REPLICATION_LOG_PREFIX_TEST)
+        .end_bound()
+        .clone();
+    let log_entries = snapshot
+        .scan(
+            &KeyRange::new(Bound::Included(REPLICATION_LOG_PREFIX_TEST.to_vec()), end),
+            ScanOptions::default(),
+        )
+        .expect("scan");
+    let mut transaction = backend.begin(TxnOptions::default()).expect("begin");
+    for (key, _) in &log_entries {
+        transaction.delete(key);
+    }
+    transaction.commit().expect("commit");
+
+    // After full prune, the head reports the compaction point (cursor),
+    // not (0, 0).
+    let head = store.replication_head().expect("head after full prune");
+    assert_eq!(head, cursor);
+}
+
+const REPLICATION_LOG_PREFIX_TEST: &[u8] = b"\0recolith/repllog/";
