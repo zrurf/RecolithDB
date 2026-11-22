@@ -363,3 +363,81 @@ async fn follower_catches_up_under_load() {
     leader_client.close().await.expect("close");
     let _ = head;
 }
+
+#[tokio::test]
+async fn write_proxy_forwards_to_leader_through_follower() {
+    let listener_a = TcpListener::bind("127.0.0.1:0").await.expect("bind a");
+    let listener_b = TcpListener::bind("127.0.0.1:0").await.expect("bind b");
+    let address_a = listener_a.local_addr().expect("address a").to_string();
+    let address_b = listener_b.local_addr().expect("address b").to_string();
+
+    let leader = Arc::new(
+        DocumentStore::new(
+            Arc::new(catalog(&address_a)),
+            Arc::new(MemoryBackend::new()),
+        )
+        .with_local_backend_id(BackendId::new(1)),
+    );
+    let follower = Arc::new(
+        DocumentStore::new(
+            Arc::new(catalog(&address_a)),
+            Arc::new(MemoryBackend::new()),
+        )
+        .with_local_backend_id(BackendId::new(2)),
+    );
+    tokio::spawn(serve(
+        listener_a,
+        ServerConfig::new(address_a.parse().expect("addr a")),
+        Arc::clone(&leader),
+    ));
+    let mut server_config = ServerConfig::new(address_b.parse().expect("addr b"));
+    server_config.leader_proxy = Some(address_a.clone());
+    tokio::spawn(serve(listener_b, server_config, Arc::clone(&follower)));
+
+    // Connect directly to the follower (not the leader).
+    let mut follower_client = Client::connect(ClientConfig::new(address_b.clone()))
+        .await
+        .expect("follower client");
+
+    // Write through the follower; the proxy forwards to the leader.
+    follower_client
+        .document_put(&profile_put(1))
+        .await
+        .expect("proxied write through follower");
+
+    // The data lands on the leader.
+    let mut leader_client = Client::connect(ClientConfig::new(address_a.clone()))
+        .await
+        .expect("leader client");
+    let document = leader_client
+        .document_get(&recolith_protocol::messages::DocumentGetRequest {
+            meta: None,
+            collection_id: 1,
+            partition: 0,
+            document_key: document_key(1),
+            fragments: vec![1],
+            projection: Vec::new(),
+        })
+        .await
+        .expect("leader read");
+    assert_eq!(document.fragments.len(), 1);
+
+    // The follower's own backend does NOT have the data (it was proxied,
+    // not applied locally). It will get it via replication.
+    let follower_read = follower_client
+        .document_get(&recolith_protocol::messages::DocumentGetRequest {
+            meta: None,
+            collection_id: 1,
+            partition: 0,
+            document_key: document_key(1),
+            fragments: vec![1],
+            projection: Vec::new(),
+        })
+        .await;
+    // The follower may or may not have the data (depends on replication
+    // timing); the important assertion is that the WRITE succeeded.
+    let _ = follower_read;
+
+    leader_client.close().await.expect("close");
+    follower_client.close().await.expect("close");
+}

@@ -279,7 +279,8 @@ pub(crate) async fn run<B: StorageBackend, S: AsyncRead + AsyncWrite + Unpin + S
                     .close()
                     .await
                     .map_err(|e| std::io::Error::other(e.to_string()))?;
-                let response_header = FrameHeader::new(header.opcode(), header.request_id());
+                let response_header =
+                    FrameHeader::new(header.opcode(), header.request_id()).as_response(status::OK);
                 let frame = codec.encode(&response_header, &response_body)?;
                 stream.write_all(&frame).await?;
                 config
@@ -375,7 +376,8 @@ pub(crate) async fn run<B: StorageBackend, S: AsyncRead + AsyncWrite + Unpin + S
                             .await
                             .map_err(|e| std::io::Error::other(e.to_string()))?;
                         let response_header =
-                            FrameHeader::new(header.opcode(), header.request_id());
+                            FrameHeader::new(header.opcode(), header.request_id())
+                                .as_response(status::OK);
                         let frame = codec.encode(&response_header, &response_body)?;
                         stream.write_all(&frame).await?;
                         config.metrics.observe_latency(header.opcode(), elapsed);
