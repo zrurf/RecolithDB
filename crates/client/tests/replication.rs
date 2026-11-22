@@ -1254,6 +1254,92 @@ async fn worker_restart_resumes_without_reseeding() {
     leader_client.close().await.expect("close");
 }
 
+#[tokio::test]
+async fn follower_reads_reject_past_the_staleness_bound() {
+    let listener_a = TcpListener::bind("127.0.0.1:0").await.expect("bind a");
+    let listener_b = TcpListener::bind("127.0.0.1:0").await.expect("bind b");
+    let address_a = listener_a.local_addr().expect("address a").to_string();
+    let address_b = listener_b.local_addr().expect("address b").to_string();
+
+    let leader = Arc::new(
+        DocumentStore::new(
+            Arc::new(catalog(&address_a)),
+            Arc::new(MemoryBackend::new()),
+        )
+        .with_local_backend_id(BackendId::new(1)),
+    );
+    let follower = Arc::new(
+        DocumentStore::new(
+            Arc::new(catalog(&address_a)),
+            Arc::new(MemoryBackend::new()),
+        )
+        .with_local_backend_id(BackendId::new(2))
+        .with_read_staleness(Duration::from_millis(300)),
+    );
+    let serve_a = tokio::spawn(serve(
+        listener_a,
+        ServerConfig::new(address_a.parse().expect("addr a")),
+        Arc::clone(&leader),
+    ));
+    tokio::spawn(serve(
+        listener_b,
+        ServerConfig::new(address_b.parse().expect("addr b")),
+        Arc::clone(&follower),
+    ));
+    tokio::spawn(run_replication_follower(
+        Arc::clone(&follower),
+        vec![address_a.clone()],
+        None,
+        20,
+        Arc::new(ServerMetrics::new()),
+    ));
+
+    let mut leader_client = Client::connect(ClientConfig::new(address_a.clone()))
+        .await
+        .expect("leader client");
+    leader_client
+        .document_put(&profile_put(1))
+        .await
+        .expect("leader put");
+    wait_for_document(&follower, 1).await;
+
+    // While the worker keeps confirming freshness the follower serves reads.
+    let mut follower_client = Client::connect(ClientConfig::new(address_b.clone()))
+        .await
+        .expect("follower client");
+    let get = recolith_protocol::messages::DocumentGetRequest {
+        meta: None,
+        collection_id: 1,
+        partition: 0,
+        document_key: document_key(1),
+        fragments: vec![1],
+        projection: Vec::new(),
+    };
+    follower_client
+        .document_get(&get)
+        .await
+        .expect("fresh follower read");
+
+    // The source disappears: freshness ages out and reads are rejected with
+    // READ_STALE.
+    leader_client.close().await.expect("close");
+    serve_a.abort();
+    let mut stale = false;
+    for _ in 0..100 {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        if let Err(recolith_client::ClientError::Server { status, .. }) =
+            follower_client.document_get(&get).await
+            && status == recolith_protocol::messages::status::READ_STALE
+        {
+            stale = true;
+            break;
+        }
+    }
+    assert!(stale, "follower reads must reject past the staleness bound");
+
+    follower_client.close().await.expect("close");
+}
+
 /// Builds a direct profile write, bypassing the network protocol.
 fn profile_write(player: u64) -> DocumentWrite {
     DocumentWrite::new(

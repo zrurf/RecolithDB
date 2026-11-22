@@ -131,6 +131,9 @@ async fn run_backend<B: StorageBackend>(
     store = store.with_local_backend_id(BackendId::new(config.placement.local_backend_id));
     store = store.with_max_log_entries(config.replication.max_log_entries);
     store = store.with_lease_quorum(config.replication.require_lease_quorum);
+    store = store.with_read_staleness(Duration::from_millis(
+        config.replication.max_read_staleness_ms,
+    ));
     let store = Arc::new(store);
     // Resume interrupted workflows until drained; each pass handles up to
     // 1,000 records, and the loop is capped so a poison record cannot hang

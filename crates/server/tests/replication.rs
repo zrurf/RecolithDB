@@ -1220,3 +1220,42 @@ async fn lease_heartbeat_entries_replicate_to_follower() {
         .expect("lease installed on follower");
     assert_eq!(record, lease_payload);
 }
+
+#[test]
+fn read_staleness_bounds_follower_reads() {
+    let store = DocumentStore::new(Arc::new(catalog()), Arc::new(MemoryBackend::new()))
+        .with_read_staleness(std::time::Duration::from_millis(50));
+
+    // The bound only fires while the store actually polls a source.
+    store
+        .check_read_freshness()
+        .expect("non-follower is unbounded");
+
+    store.mark_replication_follower(true);
+    assert!(
+        matches!(
+            store.check_read_freshness(),
+            Err(DocumentError::ReadStale {
+                staleness_ms: 0,
+                bound_ms: 50,
+            })
+        ),
+        "a follower that never confirmed freshness must read stale"
+    );
+
+    store.mark_read_fresh();
+    store.check_read_freshness().expect("fresh follower");
+
+    std::thread::sleep(std::time::Duration::from_millis(80));
+    assert!(
+        matches!(
+            store.check_read_freshness(),
+            Err(DocumentError::ReadStale { bound_ms: 50, .. })
+        ),
+        "freshness must age out past the bound"
+    );
+
+    // Leaders and standalone nodes are never blocked.
+    store.mark_replication_follower(false);
+    store.check_read_freshness().expect("leader is unbounded");
+}

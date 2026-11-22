@@ -258,6 +258,13 @@ pub struct ReplicationSettings {
     /// acknowledges its lease again.
     #[serde(default)]
     pub require_lease_quorum: bool,
+    /// Maximum age in milliseconds of a follower's data for reads to
+    /// succeed. The worker confirms freshness on every fetch that reaches
+    /// the source head; past the bound, reads return `READ_STALE`. Zero
+    /// disables the bound, and the check only fires on nodes actually
+    /// polling a source, so leaders and standalone servers are unaffected.
+    #[serde(default)]
+    pub max_read_staleness_ms: u64,
 }
 
 fn default_lease_interval_secs() -> u64 {
@@ -283,6 +290,7 @@ impl Default for ReplicationSettings {
             lease_ttl_secs: default_lease_ttl_secs(),
             auto_promote: false,
             require_lease_quorum: false,
+            max_read_staleness_ms: 0,
         }
     }
 }

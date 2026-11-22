@@ -716,6 +716,18 @@ async fn handle_query_stream<B: StorageBackend, W: AsyncWrite + Unpin>(
         .await?;
         return Ok(());
     }
+    if let Err(error) = store.check_read_freshness() {
+        send_error(
+            writer,
+            codec,
+            &metrics,
+            header.request_id(),
+            status::READ_STALE,
+            &error.to_string(),
+        )
+        .await?;
+        return Ok(());
+    }
     let total_limit = match operations::query_limit(request.limit, &request.rql) {
         Ok(limit) => limit,
         Err(error) => {

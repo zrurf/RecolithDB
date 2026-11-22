@@ -116,6 +116,8 @@ pub mod status {
     pub const MISSED_DATA: u16 = 20;
     /// A replica leader lost the lease quorum required for writes.
     pub const LEASE_LOST: u16 = 21;
+    /// A follower's data is older than the configured staleness bound.
+    pub const READ_STALE: u16 = 22;
 }
 
 /// Capability feature bits used by the handshake.

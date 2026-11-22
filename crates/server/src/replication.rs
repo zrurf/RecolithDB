@@ -73,10 +73,13 @@ pub async fn run_replication_follower<B: StorageBackend>(
         };
         if resolution == LeaderResolution::Local {
             // This backend leads the catalog's replica sets; its own log is
-            // authoritative and polling is unnecessary.
+            // authoritative and polling is unnecessary. Reads on the leader
+            // are never staleness-bounded.
             if let Some((mut client, _)) = connection.take() {
                 let _ = client.close().await;
             }
+            store.mark_replication_follower(false);
+            store.mark_read_fresh();
             failures = 0;
             continue;
         }
@@ -118,6 +121,7 @@ pub async fn run_replication_follower<B: StorageBackend>(
             let Some((client, address)) = established else {
                 continue;
             };
+            store.mark_replication_follower(true);
             // A source other than the persisted one may hold a shorter log
             // than the cursor assumes — for example a promoted follower's
             // log starts at its promotion. Re-seed so the local state
@@ -214,6 +218,15 @@ pub async fn run_replication_follower<B: StorageBackend>(
                         continue;
                     }
                 };
+                // Reads are bounded by the staleness policy only while the
+                // follower trails the source head.
+                if commit_ts == response.latest_commit_ts
+                    && sequence == u16::try_from(response.latest_sequence).unwrap_or(u16::MAX)
+                {
+                    store.mark_read_fresh();
+                } else {
+                    store.mark_read_stale();
+                }
                 let report = recolith_protocol::messages::ReplicationReportRequest {
                     meta: None,
                     follower_backend_id: store.local_backend_id().get(),

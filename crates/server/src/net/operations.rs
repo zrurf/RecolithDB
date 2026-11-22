@@ -316,6 +316,7 @@ pub(crate) fn bucket_get<B: StorageBackend>(
     request: BucketGetRequest,
 ) -> Result<OperationResponse, OperationError> {
     check_meta(store, request.meta.as_ref())?;
+    store.check_read_freshness().map_err(map_document)?;
     let id = request
         .id
         .as_ref()
@@ -584,6 +585,7 @@ pub(crate) fn bucket_scan<B: StorageBackend>(
     request: BucketScanRequest,
 ) -> Result<OperationResponse, OperationError> {
     check_meta(store, request.meta.as_ref())?;
+    store.check_read_freshness().map_err(map_document)?;
     let snapshot = store.catalog_snapshot().map_err(map_document)?;
     let bucket_id = resolve_bucket_reference(
         &snapshot,
@@ -634,6 +636,7 @@ pub(crate) fn document_get<B: StorageBackend>(
     request: DocumentGetRequest,
 ) -> Result<OperationResponse, OperationError> {
     check_meta(store, request.meta.as_ref())?;
+    store.check_read_freshness().map_err(map_document)?;
     let _read = store.read_guard().map_err(map_document)?;
     let snapshot = store.catalog_snapshot().map_err(map_document)?;
     authorize_collection(
@@ -1427,6 +1430,7 @@ pub(crate) fn query<B: StorageBackend>(
     request: QueryRequest,
 ) -> Result<OperationResponse, OperationError> {
     check_meta(store, request.meta.as_ref())?;
+    store.check_read_freshness().map_err(map_document)?;
     let limit = query_limit(request.limit, &request.rql)?;
     let page = query_page(
         store,
@@ -1494,6 +1498,7 @@ pub(crate) fn aggregate<B: StorageBackend>(
     request: AggregateRequest,
 ) -> Result<OperationResponse, OperationError> {
     check_meta(store, request.meta.as_ref())?;
+    store.check_read_freshness().map_err(map_document)?;
     let _read = store.read_guard().map_err(map_document)?;
     let parsed = parse_aggregate_query(&request.rql).map_err(map_rql)?;
     let parameters = parse_wire_parameters(&request.parameters)?;
@@ -2243,6 +2248,9 @@ fn map_document(error: DocumentError) -> OperationError {
         }
         DocumentError::LeaseQuorumLost { .. } => {
             OperationError::new(status::LEASE_LOST, error.to_string())
+        }
+        DocumentError::ReadStale { .. } => {
+            OperationError::new(status::READ_STALE, error.to_string())
         }
         DocumentError::MigrationRequired | DocumentError::Migration(_) => {
             OperationError::new(status::FAILED_PRECONDITION, error.to_string())

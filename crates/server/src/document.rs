@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::fmt;
 use std::ops::Bound;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -346,6 +346,14 @@ pub enum DocumentError {
         /// Members that acknowledged the latest lease entry.
         acked: usize,
     },
+    /// A follower's data is older than the configured staleness bound.
+    ReadStale {
+        /// Milliseconds since the follower last confirmed it matched the
+        /// source head; zero means it never confirmed.
+        staleness_ms: u64,
+        /// The configured maximum.
+        bound_ms: u64,
+    },
 }
 
 impl fmt::Display for DocumentError {
@@ -410,6 +418,14 @@ impl fmt::Display for DocumentError {
                 formatter,
                 "bucket {bucket} lease quorum lost: {acked}/{quorum} members \
                  acknowledged the latest lease"
+            ),
+            Self::ReadStale {
+                staleness_ms,
+                bound_ms,
+            } => write!(
+                formatter,
+                "follower read staleness {staleness_ms} ms exceeds the \
+                 configured bound {bound_ms} ms"
             ),
         }
     }
@@ -497,6 +513,9 @@ pub struct DocumentStore<B: StorageBackend> {
     max_log_entries: u64,
     lease_quorum: bool,
     lease_positions: Mutex<HashMap<BucketId, VecDeque<u64>>>,
+    read_staleness: Duration,
+    follower_active: AtomicBool,
+    read_fresh_at_millis: AtomicU64,
 }
 
 impl<B: StorageBackend> DocumentStore<B> {
@@ -527,6 +546,9 @@ impl<B: StorageBackend> DocumentStore<B> {
             max_log_entries: 0,
             lease_quorum: false,
             lease_positions: Mutex::new(HashMap::new()),
+            read_staleness: Duration::ZERO,
+            follower_active: AtomicBool::new(false),
+            read_fresh_at_millis: AtomicU64::new(0),
         }
     }
 
@@ -555,6 +577,69 @@ impl<B: StorageBackend> DocumentStore<B> {
     pub const fn with_lease_quorum(mut self, required: bool) -> Self {
         self.lease_quorum = required;
         self
+    }
+
+    /// Bounds how old a follower's data may be for reads to succeed.
+    ///
+    /// The follower worker confirms freshness on every fetch that reaches
+    /// the source head; once the last confirmation falls behind this bound,
+    /// read operations fail with [`DocumentError::ReadStale`]. Zero disables
+    /// the bound. The check only fires while this store acts as a follower,
+    /// so leaders and standalone nodes are never blocked.
+    #[must_use]
+    pub const fn with_read_staleness(mut self, bound: Duration) -> Self {
+        self.read_staleness = bound;
+        self
+    }
+
+    /// Marks whether this store currently polls a replication source.
+    pub fn mark_replication_follower(&self, active: bool) {
+        self.follower_active.store(active, Ordering::Relaxed);
+    }
+
+    /// Records that the local data matched the source head just now.
+    pub fn mark_read_fresh(&self) {
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|duration| u64::try_from(duration.as_millis()).unwrap_or(u64::MAX))
+            .unwrap_or(u64::MAX);
+        self.read_fresh_at_millis.store(now, Ordering::Relaxed);
+    }
+
+    /// Records that the local data no longer matches the source head.
+    pub fn mark_read_stale(&self) {
+        self.read_fresh_at_millis.store(0, Ordering::Relaxed);
+    }
+
+    /// Rejects reads whose staleness exceeds the configured bound.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DocumentError::ReadStale`] when a bounded follower has not
+    /// confirmed freshness within the bound.
+    pub fn check_read_freshness(&self) -> Result<(), DocumentError> {
+        if self.read_staleness.is_zero() || !self.follower_active.load(Ordering::Relaxed) {
+            return Ok(());
+        }
+        let fresh_at = self.read_fresh_at_millis.load(Ordering::Relaxed);
+        let age = if fresh_at == 0 {
+            // The worker has never confirmed a catch-up.
+            0
+        } else {
+            let now = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|duration| u64::try_from(duration.as_millis()).unwrap_or(u64::MAX))
+                .unwrap_or(u64::MAX);
+            now.saturating_sub(fresh_at)
+        };
+        if fresh_at > 0 && age <= self.read_staleness.as_millis() as u64 {
+            return Ok(());
+        }
+
+        Err(DocumentError::ReadStale {
+            staleness_ms: age,
+            bound_ms: self.read_staleness.as_millis() as u64,
+        })
     }
 
     /// Returns the backend identifier this store writes locally.
