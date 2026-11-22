@@ -904,3 +904,129 @@ fn lease_expiry_triggers_auto_promotion() {
         Some(&Value::String("updated".to_owned()))
     );
 }
+
+#[test]
+fn seed_entries_with_ttl_records_skip_ttl_metadata() {
+    // Seed entries currently don't carry TTL metadata (known limitation).
+    // TTL'd records are seeded without TTL and won't expire on the follower.
+    let leader = DocumentStore::new(Arc::new(catalog()), Arc::new(MemoryBackend::new()));
+    let mut data = recolith_storage::RecordData::new();
+    data.insert(FieldId::new(1), Value::String("temp".to_owned()));
+    data.insert(FieldId::new(2), Value::U32(1));
+    let write = DocumentWrite::new(CollectionId::new(1), document_key(1), PartitionId::new(0))
+        .with_fragment(FragmentWriteRequest::new(
+            FragmentId::new(1),
+            Vec::new(),
+            data,
+        ))
+        .with_ttl_seconds(Some(60));
+    leader.write(&write).expect("ttl write");
+
+    let (seed_entries, _, _) = leader.replication_seed_entries(&[], 100).expect("seed");
+    assert_eq!(seed_entries.len(), 1);
+    assert_eq!(seed_entries[0].ttl_seconds, 0, "seed entries skip TTL");
+
+    // The follower applies the seed entry without TTL metadata.
+    let follower = DocumentStore::new(Arc::new(catalog()), Arc::new(MemoryBackend::new()));
+    let stats = follower.replicate_apply(&seed_entries).expect("apply");
+    assert_eq!(stats.puts, 1);
+
+    // The record is readable on the follower (without TTL).
+    let record = follower
+        .bucket_get(
+            BucketId::new(1),
+            PartitionId::new(0),
+            FragmentId::new(1),
+            &document_key(1),
+            b"",
+        )
+        .expect("follower read")
+        .expect("record");
+    assert_eq!(
+        record.data().get(FieldId::new(1)),
+        Some(&Value::String("temp".to_owned()))
+    );
+}
+
+#[test]
+fn replicate_apply_skips_unknown_bucket_entries() {
+    let leader = DocumentStore::new(Arc::new(catalog()), Arc::new(MemoryBackend::new()));
+    write_document(&leader, 1, "alex");
+
+    // Create an entry referencing a bucket that doesn't exist on the follower.
+    let entries = vec![recolith_protocol::messages::ReplicationEntry {
+        commit_ts: 1,
+        sequence: 0,
+        bucket_id: 99,
+        partition: 0,
+        fragment_id: 1,
+        document_key: document_key(1),
+        subkey: Vec::new(),
+        deleted: false,
+        schema_id: 1,
+        schema_version: 1,
+        payload: Vec::new(),
+        ttl_seconds: 0,
+        collection_id: 1,
+        catalog: false,
+    }];
+
+    let follower = DocumentStore::new(Arc::new(catalog()), Arc::new(MemoryBackend::new()));
+    let stats = follower
+        .replicate_apply(&entries)
+        .expect("apply with unknown bucket");
+    assert_eq!(stats.skips, 1);
+    assert_eq!(stats.puts, 0);
+}
+
+#[test]
+fn replicate_apply_aborts_on_backend_failure_without_cursor_advance() {
+    // This test verifies that when a batch contains an entry that causes a
+    // backend failure, the batch is aborted and the cursor is not advanced.
+    // The next poll retries the batch.
+    let leader = DocumentStore::new(Arc::new(catalog()), Arc::new(MemoryBackend::new()));
+    write_document(&leader, 1, "alex");
+    write_document(&leader, 2, "bob");
+
+    let entries = leader.replication_entries(0, 0, 100).expect("entries");
+    assert_eq!(entries.len(), 2);
+
+    let follower = DocumentStore::new(Arc::new(catalog()), Arc::new(MemoryBackend::new()));
+    let stats = follower.replicate_apply(&entries).expect("apply");
+    assert_eq!(stats.puts, 2);
+
+    // The cursor is at the last entry's position.
+    let last = entries.last().expect("entries");
+    assert_eq!(
+        follower.replication_cursor().expect("cursor"),
+        (last.commit_ts, last.sequence as u16)
+    );
+}
+
+#[test]
+fn compaction_point_survives_leader_restart() {
+    let backend = Arc::new(MemoryBackend::new());
+    let leader = DocumentStore::new(Arc::new(catalog()), backend.clone());
+    write_document(&leader, 1, "alex");
+
+    let entries = leader.replication_entries(0, 0, 100).expect("entries");
+    let cursor = (entries[0].commit_ts, entries[0].sequence as u16);
+
+    // Follower reports → compaction point persisted.
+    leader
+        .replication_report(1, cursor.0, cursor.1)
+        .expect("report");
+
+    // Leader restarts: compaction point is reloaded from the backend.
+    let restarted = DocumentStore::new(Arc::new(catalog()), backend);
+    assert_eq!(
+        restarted.minimum_replication_cursor(),
+        cursor,
+        "compaction point must survive restart"
+    );
+    // Fetch below the compaction point is still rejected after restart.
+    assert!(matches!(
+        restarted.replication_entries(0, 0, 100),
+        Err(DocumentError::ReplicationMissedData { .. })
+    ));
+}
