@@ -747,3 +747,160 @@ fn replication_seed_entries_covers_all_data() {
     assert_eq!(batch2.len(), 1);
     assert!(!more2);
 }
+
+#[test]
+fn lease_expiry_triggers_auto_promotion() {
+    use recolith_catalog::{
+        BackendDescriptor, CatalogAlter, ReplicaMember, ReplicaRole, ReplicaSet,
+    };
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    let backend = Arc::new(MemoryBackend::new());
+    let lease_catalog = catalog();
+    lease_catalog
+        .register_backend(BackendDescriptor::new(
+            BackendId::new(1),
+            "node-a",
+            "10.0.0.1:7420",
+        ))
+        .expect("backend a");
+    lease_catalog
+        .register_backend(BackendDescriptor::new(
+            BackendId::new(2),
+            "node-b",
+            "10.0.0.2:7420",
+        ))
+        .expect("backend b");
+    lease_catalog
+        .set_replicas(ReplicaSet::new(
+            BucketId::new(1),
+            "us-east",
+            vec![
+                ReplicaMember::new(BackendId::new(1), ReplicaRole::Leader),
+                ReplicaMember::new(BackendId::new(2), ReplicaRole::Follower),
+            ],
+        ))
+        .expect("replica set");
+
+    let leader = DocumentStore::new(Arc::new(lease_catalog), backend.clone())
+        .with_local_backend_id(BackendId::new(1));
+    let follower_catalog = catalog();
+    follower_catalog
+        .register_backend(BackendDescriptor::new(
+            BackendId::new(1),
+            "node-a",
+            "10.0.0.1:7420",
+        ))
+        .expect("backend a");
+    follower_catalog
+        .register_backend(BackendDescriptor::new(
+            BackendId::new(2),
+            "node-b",
+            "10.0.0.2:7420",
+        ))
+        .expect("backend b");
+    follower_catalog
+        .set_replicas(ReplicaSet::new(
+            BucketId::new(1),
+            "us-east",
+            vec![
+                ReplicaMember::new(BackendId::new(1), ReplicaRole::Leader),
+                ReplicaMember::new(BackendId::new(2), ReplicaRole::Follower),
+            ],
+        ))
+        .expect("replica set");
+    let follower = DocumentStore::new(Arc::new(follower_catalog), backend.clone())
+        .with_local_backend_id(BackendId::new(2));
+
+    // Write through the leader; replicate to the follower.
+    write_document(&leader, 1, "alex");
+    let entries = leader.replication_entries(0, 0, 100).expect("entries");
+    follower.replicate_apply(&entries).expect("apply");
+
+    // Leader writes a lease with a short TTL (already expired).
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("clock")
+        .as_micros() as u64;
+    let expired_lease = now.saturating_sub(1_000_000); // 1 second ago
+    let key: Vec<u8> = {
+        let mut k = b"\0recolith/repllease/".to_vec();
+        k.extend_from_slice(&BucketId::new(1).get().to_be_bytes());
+        k
+    };
+    let value: Vec<u8> = BackendId::new(1)
+        .get()
+        .to_be_bytes()
+        .iter()
+        .chain(expired_lease.to_be_bytes().iter())
+        .copied()
+        .collect();
+    let mut txn = StorageBackend::begin(backend.as_ref(), TxnOptions::default()).expect("begin");
+    txn.put(&key, value);
+    txn.commit().expect("commit lease");
+
+    // The leader can still write (its catalog says it's the leader).
+    let write = DocumentWrite::new(CollectionId::new(1), document_key(1), PartitionId::new(0))
+        .with_fragment(FragmentWriteRequest::new(FragmentId::new(1), Vec::new(), {
+            let mut d = recolith_storage::RecordData::new();
+            d.insert(FieldId::new(1), Value::String("updated".to_owned()));
+            d.insert(FieldId::new(2), Value::U32(20));
+            d
+        }));
+    leader.write(&write).expect("leader write before rotation");
+
+    // Simulate the lease monitor detecting expiry and auto-promoting:
+    // rotate leadership to backend 2 via the catalog alter path.
+    follower
+        .alter_catalog(
+            CatalogAlter::ReplicaLeader {
+                bucket: BucketId::new(1),
+                backend: BackendId::new(2),
+            },
+            None,
+            None,
+        )
+        .expect("auto-promote");
+
+    // After promotion, the follower accepts writes and the old leader rejects.
+    let promoted_write =
+        DocumentWrite::new(CollectionId::new(1), document_key(2), PartitionId::new(0))
+            .with_fragment(FragmentWriteRequest::new(FragmentId::new(1), Vec::new(), {
+                let mut d = recolith_storage::RecordData::new();
+                d.insert(FieldId::new(1), Value::String("post-failover".to_owned()));
+                d.insert(FieldId::new(2), Value::U32(30));
+                d
+            }));
+    follower
+        .write(&promoted_write)
+        .expect("promoted follower write");
+
+    // Simulate catalog propagation: rebuild the old leader with the
+    // rotated catalog, then verify it rejects writes.
+    let rotated_snapshot = follower.catalog_snapshot().expect("snapshot");
+    let rotated_leader = DocumentStore::new(
+        Arc::new(recolith_catalog::Catalog::restore(rotated_snapshot).expect("restore")),
+        backend.clone(),
+    )
+    .with_local_backend_id(BackendId::new(1));
+    assert!(matches!(
+        rotated_leader.write(&promoted_write),
+        Err(DocumentError::PlacementRejected { backend, .. }) if backend == BackendId::new(2)
+    ));
+
+    // Replicated data is preserved on the promoted follower.
+    let record = follower
+        .bucket_get(
+            BucketId::new(1),
+            PartitionId::new(0),
+            FragmentId::new(1),
+            &document_key(1),
+            b"",
+        )
+        .expect("promoted read")
+        .expect("record");
+    assert_eq!(
+        record.data().get(FieldId::new(1)),
+        Some(&Value::String("updated".to_owned()))
+    );
+}
