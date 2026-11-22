@@ -114,6 +114,8 @@ pub mod status {
     pub const FAILED_PRECONDITION: u16 = 19;
     /// Replication data was compacted before the follower's cursor.
     pub const MISSED_DATA: u16 = 20;
+    /// A replica leader lost the lease quorum required for writes.
+    pub const LEASE_LOST: u16 = 21;
 }
 
 /// Capability feature bits used by the handshake.

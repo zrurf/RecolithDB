@@ -499,3 +499,97 @@ fn replica_leader_rotation_follows_enforcement() {
         })
         .expect_err("no replica set rejected");
 }
+
+#[tokio::test]
+async fn lease_quorum_fences_leader_until_majority_acks() {
+    use recolith_server::{ServerMetrics, run_lease_heartbeat};
+
+    let store = Arc::new(
+        DocumentStore::new(
+            Arc::new(catalog_with_replicas()),
+            Arc::new(MemoryBackend::new()),
+        )
+        .with_local_backend_id(BackendId::new(7))
+        .with_lease_quorum(true),
+    );
+    tokio::spawn(run_lease_heartbeat(
+        Arc::clone(&store),
+        1,
+        30,
+        Arc::new(ServerMetrics::new()),
+    ));
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+
+    let write = DocumentWrite::new(CollectionId::new(1), key(1), PartitionId::new(0))
+        .with_fragment(profile_fragment("alex"));
+
+    // The follower has not acknowledged the lease: the leader is fenced.
+    assert!(matches!(
+        store.write(&write),
+        Err(DocumentError::LeaseQuorumLost {
+            quorum: 2,
+            acked: 1,
+            ..
+        })
+    ));
+
+    // A reported cursor covering the lease entry restores quorum. No await
+    // sits between the report and the write, so the heartbeat cannot move
+    // the lease position in between.
+    let (head_ts, head_seq) = store.replication_head().expect("head");
+    store
+        .replication_report(8, head_ts, head_seq)
+        .expect("report");
+    store.write(&write).expect("quorum write");
+}
+
+#[tokio::test]
+async fn lease_quorum_is_opt_in() {
+    let store = DocumentStore::new(
+        Arc::new(catalog_with_replicas()),
+        Arc::new(MemoryBackend::new()),
+    )
+    .with_local_backend_id(BackendId::new(7));
+    let write = DocumentWrite::new(CollectionId::new(1), key(1), PartitionId::new(0))
+        .with_fragment(profile_fragment("alex"));
+    store
+        .write(&write)
+        .expect("write without quorum enforcement");
+}
+
+#[tokio::test]
+async fn lease_quorum_accepts_singleton_replica_set() {
+    use recolith_catalog::{ReplicaMember, ReplicaRole, ReplicaSet};
+    use recolith_server::{ServerMetrics, run_lease_heartbeat};
+
+    let solo = catalog();
+    solo.register_backend(recolith_catalog::BackendDescriptor::new(
+        BackendId::new(7),
+        "node-a",
+        "10.0.0.7:7420",
+    ))
+    .expect("backend");
+    solo.set_replicas(ReplicaSet::new(
+        BucketId::new(1),
+        "us-east",
+        vec![ReplicaMember::new(BackendId::new(7), ReplicaRole::Leader)],
+    ))
+    .expect("replica set");
+
+    let store = Arc::new(
+        DocumentStore::new(Arc::new(solo), Arc::new(MemoryBackend::new()))
+            .with_local_backend_id(BackendId::new(7))
+            .with_lease_quorum(true),
+    );
+    tokio::spawn(run_lease_heartbeat(
+        Arc::clone(&store),
+        1,
+        30,
+        Arc::new(ServerMetrics::new()),
+    ));
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+
+    let write = DocumentWrite::new(CollectionId::new(1), key(1), PartitionId::new(0))
+        .with_fragment(profile_fragment("alex"));
+    store.write(&write).expect("singleton quorum write");
+}

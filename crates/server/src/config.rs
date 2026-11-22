@@ -251,6 +251,13 @@ pub struct ReplicationSettings {
     /// Whether followers auto-promote when the leader lease expires.
     #[serde(default)]
     pub auto_promote: bool,
+    /// Requires a majority of each replica set to have applied the leader's
+    /// latest lease entry before the leader accepts writes. Off by default:
+    /// a leader stays writable while isolated. Enabled, a partitioned
+    /// leader is fenced and writes return `LEASE_LOST` until a majority
+    /// acknowledges its lease again.
+    #[serde(default)]
+    pub require_lease_quorum: bool,
 }
 
 fn default_lease_interval_secs() -> u64 {
@@ -275,6 +282,7 @@ impl Default for ReplicationSettings {
             lease_interval_secs: default_lease_interval_secs(),
             lease_ttl_secs: default_lease_ttl_secs(),
             auto_promote: false,
+            require_lease_quorum: false,
         }
     }
 }

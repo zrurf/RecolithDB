@@ -1,6 +1,6 @@
 //! In-process document operations over catalog metadata and a backend.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
 use std::ops::Bound;
 use std::path::PathBuf;
@@ -336,6 +336,15 @@ pub enum DocumentError {
         /// Compaction point sequence.
         compacted_sequence: u16,
     },
+    /// A replica leader lost the lease quorum required for writes.
+    LeaseQuorumLost {
+        /// Bucket whose lease lost quorum.
+        bucket: BucketId,
+        /// Members that must acknowledge the leader's lease.
+        quorum: usize,
+        /// Members that acknowledged the latest lease entry.
+        acked: usize,
+    },
 }
 
 impl fmt::Display for DocumentError {
@@ -391,6 +400,15 @@ impl fmt::Display for DocumentError {
                 "follower cursor ({cursor_commit_ts},{cursor_sequence}) is below the \
                  compaction point ({compacted_commit_ts},{compacted_sequence}); \
                  re-seed this follower from a backup"
+            ),
+            Self::LeaseQuorumLost {
+                bucket,
+                quorum,
+                acked,
+            } => write!(
+                formatter,
+                "bucket {bucket} lease quorum lost: {acked}/{quorum} members \
+                 acknowledged the latest lease"
             ),
         }
     }
@@ -476,6 +494,8 @@ pub struct DocumentStore<B: StorageBackend> {
     compacted_through: Mutex<Option<(u64, u16)>>,
     log_count: AtomicU64,
     max_log_entries: u64,
+    lease_quorum: bool,
+    lease_positions: Mutex<HashMap<BucketId, u64>>,
 }
 
 impl<B: StorageBackend> DocumentStore<B> {
@@ -504,6 +524,8 @@ impl<B: StorageBackend> DocumentStore<B> {
             compacted_through: Mutex::new(compacted_through),
             log_count: AtomicU64::new(0),
             max_log_entries: 0,
+            lease_quorum: false,
+            lease_positions: Mutex::new(HashMap::new()),
         }
     }
 
@@ -518,6 +540,19 @@ impl<B: StorageBackend> DocumentStore<B> {
     #[must_use]
     pub const fn with_local_backend_id(mut self, backend_id: BackendId) -> Self {
         self.local_backend_id = backend_id;
+        self
+    }
+
+    /// Requires a majority of the replica set to have applied the leader's
+    /// latest lease entry before user-facing writes are accepted.
+    ///
+    /// Off by default: a leader stays writable while isolated. Enabled, a
+    /// partitioned leader is fenced as soon as its followers stop applying
+    /// its lease heartbeats, which shrinks the split-brain window to the
+    /// majority-failure case.
+    #[must_use]
+    pub const fn with_lease_quorum(mut self, required: bool) -> Self {
+        self.lease_quorum = required;
         self
     }
 
@@ -615,6 +650,78 @@ impl<B: StorageBackend> DocumentStore<B> {
             backend: BackendId::new(leader),
             address,
         })
+    }
+
+    /// Validates that a user-facing write may land on this backend.
+    ///
+    /// Placement first: a replica-led bucket accepts writes only on its
+    /// leader, a placed bucket only on its placed backend. With lease
+    /// quorum enforcement enabled, the replica leader additionally
+    /// requires a majority of the replica set to have applied its latest
+    /// lease entry, which fences a partitioned leader.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DocumentError::PlacementRejected`] on a foreign placement
+    /// and [`DocumentError::LeaseQuorumLost`] when quorum enforcement is on
+    /// and the majority has not acknowledged the lease.
+    fn check_write_placement(
+        &self,
+        snapshot: &CatalogSnapshot,
+        bucket_id: BucketId,
+    ) -> Result<(), DocumentError> {
+        check_bucket_placement(snapshot, bucket_id, self.local_backend_id)?;
+        if self.lease_quorum
+            && let Some(replica_set) = snapshot.replica_sets.get(&bucket_id)
+            && replica_set.leader() == self.local_backend_id
+        {
+            self.check_lease_quorum(bucket_id, replica_set)?;
+        }
+
+        Ok(())
+    }
+
+    fn check_lease_quorum(
+        &self,
+        bucket_id: BucketId,
+        replica_set: &recolith_catalog::ReplicaSet,
+    ) -> Result<(), DocumentError> {
+        let quorum = replica_set.members().len() / 2 + 1;
+        let lease_ts = {
+            let positions = self.lease_positions.lock().map_err(|_| lock_error())?;
+            positions.get(&bucket_id).copied()
+        };
+        let Some(lease_ts) = lease_ts else {
+            return Err(DocumentError::LeaseQuorumLost {
+                bucket: bucket_id,
+                quorum,
+                acked: 0,
+            });
+        };
+        // A follower acknowledges the lease once its reported cursor covers
+        // the lease entry's log position.
+        let cursors = self.replication_follower_cursors();
+        let acked = 1_usize
+            + replica_set
+                .members()
+                .iter()
+                .filter(|member| {
+                    let member_id = member.backend_id().get();
+                    member_id != self.local_backend_id.get()
+                        && cursors.iter().any(|(backend, cursor_ts, _)| {
+                            backend == &member_id && cursor_ts >= &lease_ts
+                        })
+                })
+                .count();
+        if acked < quorum {
+            return Err(DocumentError::LeaseQuorumLost {
+                bucket: bucket_id,
+                quorum,
+                acked,
+            });
+        }
+
+        Ok(())
     }
 
     /// Resolves the replica leader address for one bucket.
@@ -963,7 +1070,7 @@ impl<B: StorageBackend> DocumentStore<B> {
                     bucket.partition_count()
                 )));
             }
-            check_bucket_placement(&snapshot, bucket.id(), self.local_backend_id)?;
+            self.check_write_placement(&snapshot, bucket.id())?;
             match fragment.cardinality() {
                 FragmentCardinality::One if !fragment_request.subkey.is_empty() => {
                     return Err(DocumentError::InvalidRequest(format!(
@@ -1199,7 +1306,7 @@ impl<B: StorageBackend> DocumentStore<B> {
                 )));
             }
             if placement_check {
-                check_bucket_placement(&snapshot, bucket.id(), self.local_backend_id)?;
+                self.check_write_placement(&snapshot, bucket.id())?;
             }
             snapshot
                 .schemas
@@ -1457,7 +1564,7 @@ impl<B: StorageBackend> DocumentStore<B> {
                 bucket.partition_count()
             )));
         }
-        check_bucket_placement(&snapshot, bucket.id(), self.local_backend_id)?;
+        self.check_write_placement(&snapshot, bucket.id())?;
         let schema = snapshot
             .schemas
             .schemas
@@ -1987,7 +2094,7 @@ impl<B: StorageBackend> DocumentStore<B> {
         let snapshot = self.catalog().snapshot()?;
         let (bucket, schema) = bucket_with_schema(&snapshot, bucket_id)?;
         validate_bucket_partition(bucket, partition)?;
-        check_bucket_placement(&snapshot, bucket.id(), self.local_backend_id)?;
+        self.check_write_placement(&snapshot, bucket.id())?;
         if bucket.policy() == BucketPolicy::Strict {
             return Err(policy_rejected(bucket));
         }
@@ -2125,7 +2232,7 @@ impl<B: StorageBackend> DocumentStore<B> {
         let snapshot = self.catalog().snapshot()?;
         let (bucket, schema) = bucket_with_schema(&snapshot, bucket_id)?;
         validate_bucket_partition(bucket, partition)?;
-        check_bucket_placement(&snapshot, bucket.id(), self.local_backend_id)?;
+        self.check_write_placement(&snapshot, bucket.id())?;
         if bucket.policy() == BucketPolicy::Strict {
             return Err(policy_rejected(bucket));
         }
@@ -2913,14 +3020,21 @@ impl<B: StorageBackend> DocumentStore<B> {
         catalog_snapshot_entry(self)
     }
 
-    /// Persists one lease record and its replication entry atomically.
+    /// Persists one lease record and its replication entry atomically and
+    /// records the entry's position for quorum checks.
     pub(crate) fn capture_replication_lease(
         &self,
         bucket_id: BucketId,
         backend_id: u64,
         expiry_micros: u64,
-    ) -> Result<(), DocumentError> {
-        capture_replication_lease(self, bucket_id, backend_id, expiry_micros)
+    ) -> Result<u64, DocumentError> {
+        let commit_ts = capture_replication_lease(self, bucket_id, backend_id, expiry_micros)?;
+        self.lease_positions
+            .lock()
+            .map_err(|_| lock_error())?
+            .insert(bucket_id, commit_ts.get());
+
+        Ok(commit_ts.get())
     }
 
     /// Builds lease replication entries for every persisted lease record.
@@ -3566,7 +3680,7 @@ pub(crate) fn capture_replication_lease(
     bucket_id: BucketId,
     backend_id: u64,
     expiry_micros: u64,
-) -> Result<(), DocumentError> {
+) -> Result<CommitTs, DocumentError> {
     let payload: Vec<u8> = backend_id
         .to_be_bytes()
         .iter()
@@ -3599,7 +3713,7 @@ pub(crate) fn capture_replication_lease(
     );
     transaction.commit()?;
 
-    Ok(())
+    Ok(commit_ts)
 }
 
 /// Builds lease replication entries for every persisted lease record.

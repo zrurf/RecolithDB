@@ -2241,6 +2241,9 @@ fn map_document(error: DocumentError) -> OperationError {
         DocumentError::ReplicationMissedData { .. } => {
             OperationError::new(status::MISSED_DATA, error.to_string())
         }
+        DocumentError::LeaseQuorumLost { .. } => {
+            OperationError::new(status::LEASE_LOST, error.to_string())
+        }
         DocumentError::MigrationRequired | DocumentError::Migration(_) => {
             OperationError::new(status::FAILED_PRECONDITION, error.to_string())
         }
