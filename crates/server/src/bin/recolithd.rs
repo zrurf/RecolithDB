@@ -41,7 +41,8 @@ async fn main() -> ExitCode {
 
 async fn run(args: Args) -> Result<(), RuntimeError> {
     let config = Config::load(&args.config)?;
-    let server_config = config.server_config()?;
+    let mut server_config = config.server_config()?;
+    server_config.leader_proxy = config.replication.leader.clone();
     if args.check_config {
         if let Some(bootstrap) = &config.catalog.bootstrap {
             let _ = load_bootstrap(bootstrap)?;

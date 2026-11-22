@@ -251,6 +251,7 @@ pub(crate) async fn run<B: StorageBackend, S: AsyncRead + AsyncWrite + Unpin + S
         }
 
         let body = codec.decode(&header, &payload)?;
+        let proxy_body = body.clone();
         if header.opcode() != opcode::BATCH {
             config.metrics.request(header.opcode());
         }
@@ -300,6 +301,51 @@ pub(crate) async fn run<B: StorageBackend, S: AsyncRead + AsyncWrite + Unpin + S
                             &response.diagnostics,
                         );
                         write_operation(&mut stream, &codec, header.request_id(), response).await?;
+                    }
+                    Err(error)
+                        if error.status() == status::FAILED_PRECONDITION
+                            && is_write_operation(header.opcode())
+                            && config.leader_proxy.is_some() =>
+                    {
+                        // Transparent write proxy: forward to the leader and
+                        // return its response to the original client.
+                        log_slow_operation(
+                            &config,
+                            header.opcode(),
+                            header.request_id(),
+                            elapsed,
+                            status::OK,
+                            &OperationDiagnostics::default(),
+                        );
+                        let leader = config.leader_proxy.as_ref().expect("checked above");
+                        let mut proxy_client = recolith_client::Client::connect(
+                            recolith_client::ClientConfig::new(leader.clone()),
+                        )
+                        .await
+                        .map_err(|e| {
+                            std::io::Error::new(
+                                std::io::ErrorKind::ConnectionRefused,
+                                e.to_string(),
+                            )
+                        })?;
+                        let response_body = proxy_client
+                            .raw_request(header.opcode(), &proxy_body)
+                            .await
+                            .map_err(|e| {
+                                std::io::Error::new(
+                                    std::io::ErrorKind::ConnectionRefused,
+                                    e.to_string(),
+                                )
+                            })?;
+                        proxy_client
+                            .close()
+                            .await
+                            .map_err(|e| std::io::Error::other(e.to_string()))?;
+                        let response_header =
+                            FrameHeader::new(header.opcode(), header.request_id());
+                        let frame = codec.encode(&response_header, &response_body)?;
+                        stream.write_all(&frame).await?;
+                        config.metrics.observe_latency(header.opcode(), elapsed);
                     }
                     Err(error) => {
                         log_slow_operation(
@@ -390,6 +436,13 @@ pub(crate) async fn run<B: StorageBackend, S: AsyncRead + AsyncWrite + Unpin + S
     }
 
     Ok(())
+}
+
+fn is_write_operation(opcode: u16) -> bool {
+    matches!(
+        opcode,
+        opcode::DOC_PUT | opcode::DOC_DELETE | opcode::BUCKET_PUT | opcode::BUCKET_DELETE
+    )
 }
 
 async fn execute<B: StorageBackend>(

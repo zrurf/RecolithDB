@@ -904,6 +904,22 @@ impl Client {
         result.map(|_| ())
     }
 
+    /// Sends a raw protocol request and returns the response body.
+    ///
+    /// Used for transparent proxy forwarding where the caller manages
+    /// request/response encoding.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ClientError`] when the exchange fails.
+    pub async fn raw_request(
+        &mut self,
+        opcode: u16,
+        payload: &[u8],
+    ) -> Result<Vec<u8>, ClientError> {
+        self.request(opcode, opcode, payload).await
+    }
+
     async fn request(
         &mut self,
         request_opcode: u16,

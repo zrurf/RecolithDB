@@ -471,15 +471,19 @@ pub(crate) fn describe_cluster<B: StorageBackend>(
             })
             .collect(),
         buckets,
-        followers: store
-            .replication_follower_cursors()
-            .into_iter()
-            .map(|(backend_id, commit_ts, sequence)| ClusterFollower {
-                backend_id,
-                commit_ts,
-                sequence: u32::from(sequence),
-            })
-            .collect(),
+        followers: {
+            let (head_ts, head_seq) = store.replication_head().map_err(map_document)?;
+            store
+                .replication_follower_cursors()
+                .into_iter()
+                .map(|(backend_id, commit_ts, sequence)| ClusterFollower {
+                    backend_id,
+                    commit_ts,
+                    sequence: u32::from(sequence),
+                    is_caught_up: (commit_ts, sequence) >= (head_ts, head_seq),
+                })
+                .collect()
+        },
     };
 
     Ok(OperationResponse {

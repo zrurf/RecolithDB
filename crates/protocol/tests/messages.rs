@@ -571,6 +571,7 @@ fn roundtrips_cluster_messages() {
             backend_id: 2,
             commit_ts: 5,
             sequence: 1,
+            is_caught_up: true,
         }],
     };
     let encoded = response.encode_to_vec();

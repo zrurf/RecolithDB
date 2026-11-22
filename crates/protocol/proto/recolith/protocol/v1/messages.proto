@@ -589,6 +589,7 @@ message ClusterFollower {
   uint64 backend_id = 1;
   uint64 commit_ts = 2;
   uint32 sequence = 3;
+  bool is_caught_up = 4;
 }
 
 message ExplainRequest {

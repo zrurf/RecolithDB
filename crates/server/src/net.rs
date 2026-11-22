@@ -67,6 +67,9 @@ pub struct ServerConfig {
     pub metrics: Arc<ServerMetrics>,
     /// Optional token and role-based authenticator.
     pub auth: Option<Arc<Authenticator>>,
+    /// Leader endpoint for write proxy forwarding. When set, write requests
+    /// rejected by placement are forwarded to this leader transparently.
+    pub leader_proxy: Option<String>,
 }
 
 impl ServerConfig {
@@ -87,6 +90,7 @@ impl ServerConfig {
             slow_query_threshold_ms: 200,
             metrics: Arc::new(ServerMetrics::new()),
             auth: None,
+            leader_proxy: None,
         }
     }
 
