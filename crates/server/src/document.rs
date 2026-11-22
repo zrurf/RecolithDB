@@ -41,17 +41,32 @@ use recolith_transaction::{
 use crate::backup::{self, BackupError, BackupStats};
 use crate::migration::{MigrationError, SchemaMigration, migrate_record};
 
+/// The leader's view of one follower's applied cursor
+/// `(backend_id, commit_ts, sequence)`.
+pub type FollowerCursorView = Vec<(u64, u64, u16)>;
+
 const REPLICATION_LOG_PREFIX: &[u8] = b"\0recolith/repllog/";
 const REPLICATION_CURSOR_KEY: &[u8] = b"\0recolith/replcursor";
 const REPLICATION_FOLLOWER_PREFIX: &[u8] = b"\0recolith/replfollow/";
 const REPLICATION_COMPACTED_KEY: &[u8] = b"\0recolith/replcompacted";
 const REPLICATION_SOURCE_KEY: &[u8] = b"\0recolith/replsource";
 const LEASE_PREFIX: &[u8] = b"\0recolith/repllease/";
+const LEASE_VIEW_PREFIX: &[u8] = b"\0recolith/replview/";
 
 /// Builds the backend key holding one bucket's leader lease record.
 pub(crate) fn lease_record_key(bucket_id: BucketId) -> Vec<u8> {
     let mut key = Vec::with_capacity(LEASE_PREFIX.len() + 8);
     key.extend_from_slice(LEASE_PREFIX);
+    key.extend_from_slice(&bucket_id.get().to_be_bytes());
+    key
+}
+
+/// Builds the backend key holding one bucket's leader-side view of follower
+/// cursors. Lease entries carry the view so a promoting candidate can
+/// enforce leader completeness.
+fn lease_view_key(bucket_id: BucketId) -> Vec<u8> {
+    let mut key = Vec::with_capacity(LEASE_VIEW_PREFIX.len() + 8);
+    key.extend_from_slice(LEASE_VIEW_PREFIX);
     key.extend_from_slice(&bucket_id.get().to_be_bytes());
     key
 }
@@ -823,6 +838,37 @@ impl<B: StorageBackend> DocumentStore<B> {
     /// # Errors
     ///
     /// Returns [`DocumentError`] if the catalog lock is poisoned.
+    /// Returns the leader's view of every follower's applied cursor for one
+    /// bucket, as carried by its latest lease entry.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DocumentError`] for backend failures or a malformed view.
+    pub fn replication_leader_view(
+        &self,
+        bucket_id: BucketId,
+    ) -> Result<Option<FollowerCursorView>, DocumentError> {
+        let storage = self.backend.snapshot()?;
+        let Some(value) = storage.get(&lease_view_key(bucket_id))? else {
+            return Ok(None);
+        };
+        let heartbeat = recolith_protocol::messages::LeaseHeartbeat::decode(value.as_slice())
+            .map_err(|error| DocumentError::InvalidRequest(error.to_string()))?;
+        let cursors = heartbeat
+            .cursors
+            .iter()
+            .map(|cursor| {
+                (
+                    cursor.backend_id,
+                    cursor.commit_ts,
+                    u16::try_from(cursor.sequence).unwrap_or(u16::MAX),
+                )
+            })
+            .collect();
+
+        Ok(Some(cursors))
+    }
+
     pub fn replica_leader_address(
         &self,
         bucket: BucketId,
@@ -2863,17 +2909,30 @@ impl<B: StorageBackend> DocumentStore<B> {
     }
 
     fn apply_replication_lease(&self, entry: &ReplicationEntry) -> Result<(), ApplySkip> {
-        if entry.payload.len() != 16 {
-            return Err(ApplySkip::Skip("malformed lease record".to_owned()));
-        }
+        let bucket_id = BucketId::new(entry.bucket_id);
+        // v1 payloads are the raw 16-byte lease record; v2 payloads are a
+        // LeaseHeartbeat that additionally carries the leader's view of
+        // follower cursors.
+        let (record, view) = if entry.payload.len() == 16 {
+            (entry.payload.clone(), None)
+        } else {
+            let heartbeat =
+                recolith_protocol::messages::LeaseHeartbeat::decode(entry.payload.as_slice())
+                    .map_err(|error| ApplySkip::Skip(error.to_string()))?;
+            let view = heartbeat.clone();
+            (
+                lease_record_value(heartbeat.backend_id, heartbeat.expiry_micros),
+                Some(view),
+            )
+        };
         let mut transaction = self
             .backend
             .begin(TxnOptions::default())
             .map_err(|error| ApplySkip::Transient(error.into()))?;
-        transaction.put(
-            &lease_record_key(BucketId::new(entry.bucket_id)),
-            entry.payload.clone(),
-        );
+        transaction.put(&lease_record_key(bucket_id), record);
+        if let Some(view) = view {
+            transaction.put(&lease_view_key(bucket_id), view.encode_to_vec());
+        }
         transaction
             .commit()
             .map_err(|error| ApplySkip::Transient(error.into()))?;
@@ -3818,19 +3877,30 @@ fn catalog_snapshot_entry(
 
 /// Persists one leader lease record and its replication log entry in the
 /// same transaction, so followers install the lease from the log instead of
-/// reading a record that only exists on the leader's backend.
+/// reading a record that only exists on the leader's backend. The entry
+/// payload carries the leader's view of every follower's applied cursor so
+/// promoting candidates can enforce leader completeness.
 pub(crate) fn capture_replication_lease(
     store: &DocumentStore<impl StorageBackend>,
     bucket_id: BucketId,
     backend_id: u64,
     expiry_micros: u64,
 ) -> Result<CommitTs, DocumentError> {
-    let payload: Vec<u8> = backend_id
-        .to_be_bytes()
-        .iter()
-        .chain(expiry_micros.to_be_bytes().iter())
-        .copied()
-        .collect();
+    let heartbeat = recolith_protocol::messages::LeaseHeartbeat {
+        backend_id,
+        expiry_micros,
+        cursors: store
+            .replication_follower_cursors()
+            .into_iter()
+            .map(
+                |(follower, commit_ts, sequence)| recolith_protocol::messages::FollowerCursor {
+                    backend_id: follower,
+                    commit_ts,
+                    sequence: u32::from(sequence),
+                },
+            )
+            .collect(),
+    };
     let commit_ts = store.clock.reserve(store.backend.as_ref())?;
     let entry = ReplicationEntry {
         commit_ts: commit_ts.get(),
@@ -3843,14 +3913,17 @@ pub(crate) fn capture_replication_lease(
         deleted: false,
         schema_id: 0,
         schema_version: 0,
-        payload,
+        payload: heartbeat.encode_to_vec(),
         ttl_seconds: 0,
         collection_id: 0,
         catalog: false,
         lease: true,
     };
     let mut transaction = store.backend.begin(TxnOptions::default())?;
-    transaction.put(&lease_record_key(bucket_id), entry.payload.clone());
+    transaction.put(
+        &lease_record_key(bucket_id),
+        lease_record_value(backend_id, expiry_micros),
+    );
     transaction.put(
         &replication_log_key(commit_ts.get(), 0),
         entry.encode_to_vec(),
@@ -3858,6 +3931,16 @@ pub(crate) fn capture_replication_lease(
     transaction.commit()?;
 
     Ok(commit_ts)
+}
+
+/// Encodes the 16-byte lease record value (backend id and expiry micros).
+fn lease_record_value(backend_id: u64, expiry_micros: u64) -> Vec<u8> {
+    backend_id
+        .to_be_bytes()
+        .iter()
+        .chain(expiry_micros.to_be_bytes().iter())
+        .copied()
+        .collect()
 }
 
 /// Builds lease replication entries for every persisted lease record.

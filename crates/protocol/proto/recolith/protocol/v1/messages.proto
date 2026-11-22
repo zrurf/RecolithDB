@@ -533,6 +533,21 @@ message CatalogSnapshotData {
   repeated bytes values = 3;
 }
 
+// Payload of a v2 lease replication entry. The leader attaches its view of
+// every follower's applied cursor so a promoting candidate can enforce
+// leader completeness: it must not trail any other follower.
+message LeaseHeartbeat {
+  uint64 backend_id = 1;
+  uint64 expiry_micros = 2;
+  repeated FollowerCursor cursors = 3;
+}
+
+message FollowerCursor {
+  uint64 backend_id = 1;
+  uint64 commit_ts = 2;
+  uint32 sequence = 3;
+}
+
 message ClusterRequest {
   RequestMeta meta = 1;
 }

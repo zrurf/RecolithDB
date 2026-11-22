@@ -162,6 +162,50 @@ pub async fn run_lease_monitor<B: StorageBackend>(
                 );
                 continue;
             }
+            // Leader completeness: a candidate must not trail another
+            // follower, or promoting would discard tail writes that only a
+            // more up-to-date follower holds. The leader's last cursor view
+            // is the observation: a candidate whose own view entry trails
+            // another follower defers to it. A candidate the leader never
+            // observed compares its live cursor instead — a follower that
+            // seeded or caught up to the source head holds at least the
+            // view's newest position, while a trailing one does not. Equal
+            // cursors resolve through the alter's first-writer-wins.
+            match store.replication_leader_view(*bucket_id) {
+                Ok(Some(view)) => {
+                    let mine = view
+                        .iter()
+                        .find(|(follower, _, _)| *follower == local)
+                        .map(|&(_, ts, seq)| (ts, seq));
+                    let (my_ts, my_seq) = match mine {
+                        Some(position) => position,
+                        None => match store.replication_cursor() {
+                            Ok(cursor) => cursor,
+                            Err(error) => {
+                                tracing::warn!(%error, "lease monitor: cursor read failed");
+                                continue;
+                            }
+                        },
+                    };
+                    if let Some((ahead_ts, ahead)) = view.iter().find_map(|&(follower, ts, seq)| {
+                        (follower != local && (ts, seq) > (my_ts, my_seq)).then_some((ts, follower))
+                    }) {
+                        tracing::warn!(
+                            bucket = bucket_id.get(),
+                            local_backend = local,
+                            ahead_backend = ahead,
+                            ahead_commit_ts = ahead_ts,
+                            "promotion deferred: another follower holds newer data"
+                        );
+                        continue;
+                    }
+                }
+                Ok(None) => {}
+                Err(error) => {
+                    tracing::warn!(%error, "lease monitor: leader view read failed");
+                    continue;
+                }
+            }
             // Try to promote this backend via the catalog alter path.
             // The alter is atomic (first-writer-wins), so only one follower
             // can successfully rotate.

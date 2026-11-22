@@ -1196,17 +1196,29 @@ async fn lease_heartbeat_entries_replicate_to_follower() {
         30,
         Arc::new(recolith_server::ServerMetrics::new()),
     ));
+    // A follower cursor report lands in the leader's view.
+    leader.replication_report(2, 1, 0).expect("report");
     tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
 
-    // The heartbeat logged lease entries alongside the lease record.
-    let entries = leader.replication_entries(0, 0, 100).expect("entries");
-    let lease_payload = entries
+    // The heartbeat logged lease entries alongside the lease record. The
+    // v2 entry payload is a LeaseHeartbeat that also carries the leader's
+    // cursor view.
+    use prost::Message as _;
+    use recolith_protocol::messages::LeaseHeartbeat;
+    let (min_ts, min_seq) = leader.minimum_replication_cursor();
+    let entries = leader
+        .replication_entries(min_ts, min_seq, 100)
+        .expect("entries");
+    let entry = entries
         .iter()
         .rev()
         .find(|entry| entry.lease)
-        .expect("heartbeat must append lease entries to the log")
-        .payload
-        .clone();
+        .expect("heartbeat must append lease entries to the log");
+    let heartbeat = LeaseHeartbeat::decode(entry.payload.as_slice()).expect("lease heartbeat");
+    assert!(
+        !heartbeat.cursors.is_empty(),
+        "v2 lease entries carry the leader's cursor view"
+    );
 
     // The follower installs the lease locally from the log entries.
     follower.replicate_apply(&entries).expect("apply");
@@ -1218,7 +1230,24 @@ async fn lease_heartbeat_entries_replicate_to_follower() {
         .get(&key)
         .expect("lease read")
         .expect("lease installed on follower");
-    assert_eq!(record, lease_payload);
+    let expected: Vec<u8> = heartbeat
+        .backend_id
+        .to_be_bytes()
+        .iter()
+        .chain(heartbeat.expiry_micros.to_be_bytes().iter())
+        .copied()
+        .collect();
+    assert_eq!(record, expected);
+
+    // The view record lands next to the lease record.
+    let mut view_key = b"\0recolith/replview/".to_vec();
+    view_key.extend_from_slice(&BucketId::new(1).get().to_be_bytes());
+    let view = storage
+        .get(&view_key)
+        .expect("view read")
+        .expect("leader view installed on follower");
+    let decoded_view = LeaseHeartbeat::decode(view.as_slice()).expect("view heartbeat");
+    assert_eq!(decoded_view.cursors, heartbeat.cursors);
 }
 
 #[test]
@@ -1258,4 +1287,137 @@ fn read_staleness_bounds_follower_reads() {
     // Leaders and standalone nodes are never blocked.
     store.mark_replication_follower(false);
     store.check_read_freshness().expect("leader is unbounded");
+}
+
+#[tokio::test]
+async fn lease_monitor_defers_promotion_to_the_caught_up_follower() {
+    use prost::Message as _;
+    use recolith_catalog::{BackendDescriptor, ReplicaMember, ReplicaRole, ReplicaSet};
+    use recolith_protocol::messages::{FollowerCursor, LeaseHeartbeat};
+    use recolith_server::{ServerMetrics, run_lease_monitor};
+
+    let build = |local: u64| {
+        let catalog = catalog();
+        for id in 1..=3_u64 {
+            catalog
+                .register_backend(BackendDescriptor::new(
+                    BackendId::new(id),
+                    format!("node-{id}"),
+                    "10.0.0.0:7420",
+                ))
+                .expect("backend");
+        }
+        catalog
+            .set_replicas(ReplicaSet::new(
+                BucketId::new(1),
+                "us-east",
+                vec![
+                    ReplicaMember::new(BackendId::new(1), ReplicaRole::Leader),
+                    ReplicaMember::new(BackendId::new(2), ReplicaRole::Follower),
+                    ReplicaMember::new(BackendId::new(3), ReplicaRole::Follower),
+                ],
+            ))
+            .expect("replica set");
+        DocumentStore::new(Arc::new(catalog), Arc::new(MemoryBackend::new()))
+            .with_local_backend_id(BackendId::new(local))
+    };
+
+    // The expired lease entry carries the leader's view: follower 2 applied
+    // up to commit_ts 10 while follower 3 reached 50.
+    let past = now_micros_for_test().saturating_sub(1_000_000);
+    let heartbeat = LeaseHeartbeat {
+        backend_id: 1,
+        expiry_micros: past,
+        cursors: vec![
+            FollowerCursor {
+                backend_id: 2,
+                commit_ts: 10,
+                sequence: 0,
+            },
+            FollowerCursor {
+                backend_id: 3,
+                commit_ts: 50,
+                sequence: 0,
+            },
+        ],
+    };
+    let entry = recolith_protocol::messages::ReplicationEntry {
+        commit_ts: 100,
+        sequence: 0,
+        bucket_id: 1,
+        partition: 0,
+        fragment_id: 0,
+        document_key: Vec::new(),
+        subkey: Vec::new(),
+        deleted: false,
+        schema_id: 0,
+        schema_version: 0,
+        payload: heartbeat.encode_to_vec(),
+        ttl_seconds: 0,
+        collection_id: 0,
+        catalog: false,
+        lease: true,
+    };
+
+    // Follower 2 is behind (its view entry trails follower 3) and must
+    // defer; follower 3 is the most up-to-date and promotes.
+    let lagging = Arc::new(build(2));
+    let caught_up = Arc::new(build(3));
+    lagging
+        .replicate_apply(std::slice::from_ref(&entry))
+        .expect("apply");
+    caught_up.replicate_apply(&[entry]).expect("apply");
+
+    tokio::spawn(run_lease_monitor(
+        Arc::clone(&lagging),
+        1,
+        true,
+        Arc::new(ServerMetrics::new()),
+    ));
+    tokio::spawn(run_lease_monitor(
+        Arc::clone(&caught_up),
+        1,
+        true,
+        Arc::new(ServerMetrics::new()),
+    ));
+
+    let mut promoted = false;
+    for _ in 0..60 {
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        let leads = caught_up
+            .catalog_snapshot()
+            .expect("snapshot")
+            .replica_sets
+            .get(&BucketId::new(1))
+            .map(|set| set.leader() == BackendId::new(3))
+            .unwrap_or(false);
+        if leads {
+            promoted = true;
+            break;
+        }
+    }
+    assert!(promoted, "the caught-up follower never promoted");
+
+    // Give the lagging follower's monitor time to act; it must keep
+    // deferring because its view entry trails follower 3.
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    let leader = lagging
+        .catalog_snapshot()
+        .expect("snapshot")
+        .replica_sets
+        .get(&BucketId::new(1))
+        .map(|set| set.leader())
+        .expect("replica set");
+    assert_ne!(
+        leader,
+        BackendId::new(2),
+        "the lagging follower must not promote over a more up-to-date one"
+    );
+}
+
+fn now_micros_for_test() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_micros() as u64)
+        .unwrap_or(u64::MAX)
 }
