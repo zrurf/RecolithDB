@@ -42,6 +42,8 @@ use crate::migration::{MigrationError, SchemaMigration, migrate_record};
 
 const REPLICATION_LOG_PREFIX: &[u8] = b"\0recolith/repllog/";
 const REPLICATION_CURSOR_KEY: &[u8] = b"\0recolith/replcursor";
+const REPLICATION_FOLLOWER_PREFIX: &[u8] = b"\0recolith/replfollow/";
+const REPLICATION_COMPACTED_KEY: &[u8] = b"\0recolith/replcompacted";
 
 /// Why one replication entry could not be applied.
 enum ApplySkip {
@@ -311,6 +313,17 @@ pub enum DocumentError {
         /// Backend the store writes locally.
         local: BackendId,
     },
+    /// A replication follower's cursor is below the compaction point.
+    ReplicationMissedData {
+        /// The follower's cursor position.
+        cursor_commit_ts: u64,
+        /// Follower cursor sequence.
+        cursor_sequence: u16,
+        /// The compaction point (entries below are gone).
+        compacted_commit_ts: u64,
+        /// Compaction point sequence.
+        compacted_sequence: u16,
+    },
 }
 
 impl fmt::Display for DocumentError {
@@ -355,6 +368,17 @@ impl fmt::Display for DocumentError {
             } => write!(
                 formatter,
                 "bucket {bucket} is placed on backend {backend}; local backend is {local}"
+            ),
+            Self::ReplicationMissedData {
+                cursor_commit_ts,
+                cursor_sequence,
+                compacted_commit_ts,
+                compacted_sequence,
+            } => write!(
+                formatter,
+                "follower cursor ({cursor_commit_ts},{cursor_sequence}) is below the \
+                 compaction point ({compacted_commit_ts},{compacted_sequence}); \
+                 re-seed this follower from a backup"
             ),
         }
     }
@@ -425,8 +449,15 @@ pub struct DocumentStore<B: StorageBackend> {
 
 impl<B: StorageBackend> DocumentStore<B> {
     /// Creates a document store.
+    ///
+    /// Previously reported follower cursors and the compaction point are
+    /// loaded from the backend so compaction resumes without waiting for
+    /// followers to re-report.
     #[must_use]
     pub fn new(catalog: Arc<Catalog>, backend: Arc<B>) -> Self {
+        let loaded_cursors = load_replication_cursors(backend.as_ref()).unwrap_or_default();
+        let compacted_through = load_compaction_point(backend.as_ref())
+            .unwrap_or_else(|_| min_replication_cursor(&loaded_cursors));
         Self {
             catalog: RwLock::new(catalog),
             backend,
@@ -438,8 +469,8 @@ impl<B: StorageBackend> DocumentStore<B> {
             workflow_step_timeout: None,
             workflow_default_async: false,
             local_backend_id: BackendId::new(0),
-            replication_cursors: Mutex::new(BTreeMap::new()),
-            compacted_through: Mutex::new(None),
+            replication_cursors: Mutex::new(loaded_cursors.clone()),
+            compacted_through: Mutex::new(compacted_through),
         }
     }
 
@@ -2180,10 +2211,12 @@ impl<B: StorageBackend> DocumentStore<B> {
             if let Some((compacted_ts, compacted_seq)) = *compacted
                 && (after_commit_ts, after_sequence) < (compacted_ts, compacted_seq)
             {
-                return Err(DocumentError::InvalidRequest(
-                    "replication log was compacted before the requested cursor;                      re-seed this follower from a backup"
-                        .to_owned(),
-                ));
+                return Err(DocumentError::ReplicationMissedData {
+                    cursor_commit_ts: after_commit_ts,
+                    cursor_sequence: after_sequence,
+                    compacted_commit_ts: compacted_ts,
+                    compacted_sequence: compacted_seq,
+                });
             }
         }
         let entries = storage.scan(
@@ -2240,6 +2273,25 @@ impl<B: StorageBackend> DocumentStore<B> {
         commit_ts: u64,
         sequence: u16,
     ) -> Result<u64, DocumentError> {
+        {
+            let compacted = self.compacted_through.lock().map_err(|_| lock_error())?;
+            if let Some((compacted_ts, compacted_seq)) = *compacted
+                && (commit_ts, sequence) < (compacted_ts, compacted_seq)
+            {
+                return Err(DocumentError::ReplicationMissedData {
+                    cursor_commit_ts: commit_ts,
+                    cursor_sequence: sequence,
+                    compacted_commit_ts: compacted_ts,
+                    compacted_sequence: compacted_seq,
+                });
+            }
+        }
+        persist_replication_follower_cursor(
+            self.backend.as_ref(),
+            follower_backend_id,
+            commit_ts,
+            sequence,
+        )?;
         {
             let mut cursors = self.replication_cursors.lock().map_err(|_| lock_error())?;
             cursors.insert(follower_backend_id, (commit_ts, sequence));
@@ -2309,6 +2361,7 @@ impl<B: StorageBackend> DocumentStore<B> {
                 *compacted = Some(min);
             }
         }
+        persist_compaction_point(self.backend.as_ref(), min.0, min.1)?;
 
         Ok(pruned)
     }
@@ -3213,6 +3266,98 @@ fn replication_log_position(key: &[u8]) -> (u64, u16) {
         u64::from_be_bytes(suffix[..8].try_into().expect("eight bytes")),
         u16::from_be_bytes(suffix[8..10].try_into().expect("two bytes")),
     )
+}
+
+fn load_replication_cursors(
+    backend: &impl StorageBackend,
+) -> Result<BTreeMap<u64, (u64, u16)>, DocumentError> {
+    let storage = backend.snapshot()?;
+    let end = KeyRange::prefix(REPLICATION_FOLLOWER_PREFIX)
+        .end_bound()
+        .clone();
+    let entries = storage.scan(
+        &KeyRange::new(Bound::Included(REPLICATION_FOLLOWER_PREFIX.to_vec()), end),
+        ScanOptions {
+            limit: None,
+            reverse: false,
+        },
+    )?;
+    let mut cursors = BTreeMap::new();
+    for (key, value) in entries {
+        let Some(suffix) = key.strip_prefix(REPLICATION_FOLLOWER_PREFIX) else {
+            continue;
+        };
+        if suffix.len() != 8 || value.len() != 10 {
+            continue;
+        }
+        let backend_id = u64::from_be_bytes(suffix.try_into().expect("eight bytes"));
+        let commit_ts = u64::from_be_bytes(value[..8].try_into().expect("eight bytes"));
+        let sequence = u16::from_be_bytes(value[8..10].try_into().expect("two bytes"));
+        cursors.insert(backend_id, (commit_ts, sequence));
+    }
+
+    Ok(cursors)
+}
+
+fn min_replication_cursor(cursors: &BTreeMap<u64, (u64, u16)>) -> Option<(u64, u16)> {
+    cursors.values().copied().min()
+}
+
+fn persist_replication_follower_cursor(
+    backend: &impl StorageBackend,
+    follower_backend_id: u64,
+    commit_ts: u64,
+    sequence: u16,
+) -> Result<(), DocumentError> {
+    let mut key = Vec::with_capacity(REPLICATION_FOLLOWER_PREFIX.len() + 8);
+    key.extend_from_slice(REPLICATION_FOLLOWER_PREFIX);
+    key.extend_from_slice(&follower_backend_id.to_be_bytes());
+    let value: Vec<u8> = commit_ts
+        .to_be_bytes()
+        .iter()
+        .chain(sequence.to_be_bytes().iter())
+        .copied()
+        .collect();
+    let mut transaction = backend.begin(TxnOptions::default())?;
+    transaction.put(&key, value);
+    transaction.commit()?;
+
+    Ok(())
+}
+
+fn persist_compaction_point(
+    backend: &impl StorageBackend,
+    commit_ts: u64,
+    sequence: u16,
+) -> Result<(), DocumentError> {
+    let value: Vec<u8> = commit_ts
+        .to_be_bytes()
+        .iter()
+        .chain(sequence.to_be_bytes().iter())
+        .copied()
+        .collect();
+    let mut transaction = backend.begin(TxnOptions::default())?;
+    transaction.put(REPLICATION_COMPACTED_KEY, value);
+    transaction.commit()?;
+
+    Ok(())
+}
+
+fn load_compaction_point(
+    backend: &impl StorageBackend,
+) -> Result<Option<(u64, u16)>, DocumentError> {
+    let storage = backend.snapshot()?;
+    let Some(value) = storage.get(REPLICATION_COMPACTED_KEY)? else {
+        return Ok(None);
+    };
+    if value.len() != 10 {
+        return Ok(None);
+    }
+
+    Ok(Some((
+        u64::from_be_bytes(value[..8].try_into().expect("eight bytes")),
+        u16::from_be_bytes(value[8..].try_into().expect("two bytes")),
+    )))
 }
 
 fn current_micros() -> u64 {

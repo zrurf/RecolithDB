@@ -8,6 +8,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use recolith_backend::StorageBackend;
+use recolith_client::ClientError;
 use recolith_protocol::messages::ReplicationFetchRequest;
 
 use crate::document::DocumentStore;
@@ -130,6 +131,22 @@ pub async fn run_replication_follower<B: StorageBackend>(
                     tracing::warn!(%error, "replication cursor report failed");
                 }
                 failures = 0;
+            }
+            Err(
+                error @ ClientError::Server {
+                    status: recolith_protocol::messages::status::MISSED_DATA,
+                    ..
+                },
+            ) => {
+                metrics.replication_error();
+                tracing::error!(
+                    %error,
+                    "replication data was compacted before this follower's cursor;                      stop the follower, re-seed it from a backup, then restart"
+                );
+                if let Some(mut closed) = connection.take() {
+                    let _ = closed.close().await;
+                }
+                return;
             }
             Err(error) => {
                 metrics.replication_error();

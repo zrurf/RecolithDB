@@ -112,6 +112,8 @@ pub mod status {
     pub const UNSUPPORTED_COMPRESSION: u16 = 18;
     /// Operation is not valid for the current resource state.
     pub const FAILED_PRECONDITION: u16 = 19;
+    /// Replication data was compacted before the follower's cursor.
+    pub const MISSED_DATA: u16 = 20;
 }
 
 /// Capability feature bits used by the handshake.

@@ -360,14 +360,17 @@ fn cursor_reports_prune_consumed_entries() {
     let below = leader.replication_entries(0, 0, 100);
     assert!(matches!(
         below,
-        Err(DocumentError::InvalidRequest(message)) if message.contains("compacted")
+        Err(DocumentError::ReplicationMissedData { .. })
     ));
 
-    // A second follower reporting a younger cursor cannot prune more.
-    let pruned = leader
-        .replication_report(2, entries[0].commit_ts, entries[0].sequence as u16)
-        .expect("report");
-    assert_eq!(pruned, 0);
+    // A second follower reporting below the compaction point is rejected
+    // with missed-data semantics.
+    let stale_report =
+        leader.replication_report(2, entries[0].commit_ts, entries[0].sequence as u16);
+    assert!(matches!(
+        stale_report,
+        Err(DocumentError::ReplicationMissedData { .. })
+    ));
 
     // A fresh follower seeded with the earlier entries continues from its
     // own cursor, which equals the compaction point.
@@ -569,4 +572,72 @@ fn replication_backoff_doubles_and_caps() {
     assert_eq!(replication_backoff_ms(500, 100), 60_000);
     // The delay never drops below the configured base.
     assert_eq!(replication_backoff_ms(500, 0), 500);
+}
+
+#[test]
+fn follower_cursors_persist_across_leader_restart() {
+    let backend = Arc::new(MemoryBackend::new());
+    let leader = DocumentStore::new(Arc::new(catalog()), backend.clone());
+    write_document(&leader, 1, "alex");
+    write_document(&leader, 2, "bob");
+
+    // Follower reports a cursor; the leader persists it.
+    let entries = leader.replication_entries(0, 0, 100).expect("entries");
+    let cursor = (entries[0].commit_ts, entries[0].sequence as u16);
+    leader
+        .replication_report(1, cursor.0, cursor.1)
+        .expect("report");
+
+    // Restart the leader: cursors are reloaded from the same backend.
+    let restarted = DocumentStore::new(Arc::new(catalog()), Arc::clone(&backend));
+    assert_eq!(
+        restarted.replication_follower_cursors(),
+        vec![(1, cursor.0, cursor.1)],
+        "persisted cursor must survive restart"
+    );
+    assert_eq!(
+        restarted.minimum_replication_cursor(),
+        cursor,
+        "compaction point restored from persisted cursors"
+    );
+}
+
+#[test]
+fn missed_data_rejected_on_fetch_and_report() {
+    let leader = DocumentStore::new(Arc::new(catalog()), Arc::new(MemoryBackend::new()));
+    write_document(&leader, 1, "alex");
+    write_document(&leader, 2, "bob");
+    write_document(&leader, 3, "cara");
+
+    // Follower A reports a cursor at entry 1 → compaction prunes entry 0.
+    let entries = leader.replication_entries(0, 0, 100).expect("entries");
+    let compaction_cursor = (entries[0].commit_ts, entries[0].sequence as u16);
+    leader
+        .replication_report(1, compaction_cursor.0, compaction_cursor.1)
+        .expect("first report");
+
+    // Follower B reports a cursor BELOW the compaction point → missed data.
+    let stale_cursor = (
+        entries[0].commit_ts.saturating_sub(1),
+        entries[0].sequence as u16,
+    );
+    let report = leader.replication_report(2, stale_cursor.0, stale_cursor.1);
+    assert!(
+        matches!(report, Err(DocumentError::ReplicationMissedData { .. })),
+        "stale report must be rejected"
+    );
+
+    // Fetch below the compaction point is also rejected.
+    let fetch = leader.replication_entries(0, 0, 100);
+    assert!(matches!(
+        fetch,
+        Err(DocumentError::ReplicationMissedData { .. })
+    ));
+
+    // Fetch from the compaction point succeeds.
+    let page = leader
+        .replication_entries(compaction_cursor.0, compaction_cursor.1, 100)
+        .expect("fetch from compaction point");
+    assert_eq!(page.len(), 2);
+    assert_eq!(page[0].document_key, document_key(2));
 }

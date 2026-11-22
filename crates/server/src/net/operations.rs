@@ -2206,6 +2206,9 @@ fn map_document(error: DocumentError) -> OperationError {
         DocumentError::PlacementRejected { .. } => {
             OperationError::new(status::FAILED_PRECONDITION, error.to_string())
         }
+        DocumentError::ReplicationMissedData { .. } => {
+            OperationError::new(status::MISSED_DATA, error.to_string())
+        }
         DocumentError::MigrationRequired | DocumentError::Migration(_) => {
             OperationError::new(status::FAILED_PRECONDITION, error.to_string())
         }
