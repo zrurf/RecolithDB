@@ -54,8 +54,10 @@ pub async fn run_replication_follower<B: StorageBackend>(
     }
     let mut connection: Option<(recolith_client::Client, String)> = None;
     let mut last_source: Option<String> = None;
+    let mut persisted_source = store.replication_source().ok().flatten();
+    let mut source_identity: Option<u64> = None;
     let mut failures = 0_u32;
-    let mut seed_needed = true;
+    let mut seed_needed = false;
     loop {
         tokio::time::sleep(Duration::from_millis(replication_backoff_ms(
             poll_interval_ms,
@@ -75,7 +77,6 @@ pub async fn run_replication_follower<B: StorageBackend>(
             if let Some((mut client, _)) = connection.take() {
                 let _ = client.close().await;
             }
-            seed_needed = true;
             failures = 0;
             continue;
         }
@@ -92,11 +93,9 @@ pub async fn run_replication_follower<B: StorageBackend>(
         // example after the catalog switched to a promoted leader.
         if let Some((_, source)) = connection.as_ref()
             && !candidates.contains(source)
+            && let Some((mut client, _)) = connection.take()
         {
-            if let Some((mut client, _)) = connection.take() {
-                let _ = client.close().await;
-            }
-            seed_needed = true;
+            let _ = client.close().await;
         }
         if connection.is_none() {
             let mut established = None;
@@ -119,17 +118,23 @@ pub async fn run_replication_follower<B: StorageBackend>(
             let Some((client, address)) = established else {
                 continue;
             };
-            // A different address may hold a shorter log than the cursor
-            // assumes — for example a promoted follower's log starts at its
-            // promotion. Re-seed so the local state converges on the new
-            // source's full data.
-            if last_source
+            // A source other than the persisted one may hold a shorter log
+            // than the cursor assumes — for example a promoted follower's
+            // log starts at its promotion. Re-seed so the local state
+            // converges on the new source's full data. The same source
+            // resumes incrementally from the persisted cursor, so restarts
+            // skip the full seed pass.
+            let source_id = store.backend_id_for_address(&address).ok().flatten();
+            let known_same = match (persisted_source, source_id) {
+                (Some(persisted), Some(current)) => persisted == current,
+                _ => false,
+            };
+            let runtime_same = last_source
                 .as_ref()
-                .is_some_and(|previous| previous != &address)
-            {
-                seed_needed = true;
-            }
+                .is_some_and(|previous| previous == &address);
+            seed_needed = !known_same && !runtime_same;
             last_source = Some(address.clone());
+            source_identity = source_id;
             connection = Some((client, address));
         }
         if seed_needed {
@@ -139,6 +144,7 @@ pub async fn run_replication_follower<B: StorageBackend>(
             if seed_from_source(&store, client, &metrics).await {
                 seed_needed = false;
                 failures = 0;
+                confirm_source(&store, source_identity, &mut persisted_source);
             } else {
                 failures = failures.saturating_add(1);
                 if let Some((mut closed, _)) = connection.take() {
@@ -169,6 +175,7 @@ pub async fn run_replication_follower<B: StorageBackend>(
         match client.replication_fetch(&request).await {
             Ok(response) => {
                 metrics.replication_leader_position(response.latest_commit_ts);
+                confirm_source(&store, source_identity, &mut persisted_source);
                 // Track the source head so a promotion after a partial
                 // catch-up still allocates commit timestamps above every
                 // position the source may have used.
@@ -244,6 +251,25 @@ pub async fn run_replication_follower<B: StorageBackend>(
                 }
             }
         }
+    }
+}
+
+/// Persists the current source's backend identifier after a successful
+/// fetch so restarts resume incrementally instead of re-seeding.
+fn confirm_source<B: StorageBackend>(
+    store: &DocumentStore<B>,
+    source_identity: Option<u64>,
+    persisted_source: &mut Option<u64>,
+) {
+    let Some(current) = source_identity else {
+        return;
+    };
+    if *persisted_source == Some(current) {
+        return;
+    }
+    match store.record_replication_source(current) {
+        Ok(()) => *persisted_source = Some(current),
+        Err(error) => tracing::warn!(%error, "replication source persist failed"),
     }
 }
 

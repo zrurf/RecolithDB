@@ -18,8 +18,8 @@ use recolith_protocol::messages::{
 };
 use recolith_schema::{Field, RecordSchema, Type};
 use recolith_server::{
-    DocumentStore, ServerConfig, ServerMetrics, run_lease_heartbeat, run_lease_monitor,
-    run_replication_follower, serve,
+    DocumentError, DocumentStore, DocumentWrite, FragmentWriteRequest, ServerConfig, ServerMetrics,
+    run_lease_heartbeat, run_lease_monitor, run_replication_follower, serve,
 };
 use tokio::net::TcpListener;
 
@@ -1163,4 +1163,312 @@ async fn three_node_fjall_failover_soak() {
         30,
         "old leader retains only its own writes"
     );
+}
+
+#[tokio::test]
+async fn worker_restart_resumes_without_reseeding() {
+    let listener_a = TcpListener::bind("127.0.0.1:0").await.expect("bind a");
+    let listener_b = TcpListener::bind("127.0.0.1:0").await.expect("bind b");
+    let address_a = listener_a.local_addr().expect("address a").to_string();
+    let address_b = listener_b.local_addr().expect("address b").to_string();
+
+    let leader = Arc::new(
+        DocumentStore::new(
+            Arc::new(catalog(&address_a)),
+            Arc::new(MemoryBackend::new()),
+        )
+        .with_local_backend_id(BackendId::new(1)),
+    );
+    let follower = Arc::new(
+        DocumentStore::new(
+            Arc::new(catalog(&address_a)),
+            Arc::new(MemoryBackend::new()),
+        )
+        .with_local_backend_id(BackendId::new(2)),
+    );
+    tokio::spawn(serve(
+        listener_a,
+        ServerConfig::new(address_a.parse().expect("addr a")),
+        Arc::clone(&leader),
+    ));
+    tokio::spawn(serve(
+        listener_b,
+        ServerConfig::new(address_b.parse().expect("addr b")),
+        Arc::clone(&follower),
+    ));
+    let metrics1 = Arc::new(ServerMetrics::new());
+    let worker1 = tokio::spawn(run_replication_follower(
+        Arc::clone(&follower),
+        vec![address_a.clone()],
+        None,
+        20,
+        Arc::clone(&metrics1),
+    ));
+
+    let mut leader_client = Client::connect(ClientConfig::new(address_a.clone()))
+        .await
+        .expect("leader client");
+    for player in 1..=3_u64 {
+        leader_client
+            .document_put(&profile_put(player))
+            .await
+            .expect("leader put");
+    }
+    wait_for_document(&follower, 3).await;
+
+    // The source identity is persisted after the successful fetch.
+    let mut persisted = false;
+    for _ in 0..100 {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        if follower.replication_source().expect("source") == Some(1) {
+            persisted = true;
+            break;
+        }
+    }
+    assert!(persisted, "source identity was never persisted");
+
+    // Restart: the first worker stops and a fresh one takes over. It must
+    // resume from the cursor instead of running the full seed pass.
+    worker1.abort();
+    for player in 4..=5_u64 {
+        leader_client
+            .document_put(&profile_put(player))
+            .await
+            .expect("leader put");
+    }
+    let metrics2 = Arc::new(ServerMetrics::new());
+    tokio::spawn(run_replication_follower(
+        Arc::clone(&follower),
+        vec![address_a.clone()],
+        None,
+        20,
+        Arc::clone(&metrics2),
+    ));
+    wait_for_document(&follower, 5).await;
+    assert_eq!(
+        metrics2.snapshot().replication_applied,
+        2,
+        "the restarted worker must apply only the new writes, not the seed"
+    );
+
+    leader_client.close().await.expect("close");
+}
+
+/// Builds a direct profile write, bypassing the network protocol.
+fn profile_write(player: u64) -> DocumentWrite {
+    DocumentWrite::new(
+        CollectionId::new(1),
+        document_key(player),
+        PartitionId::new(0),
+    )
+    .with_fragment(FragmentWriteRequest::new(FragmentId::new(1), Vec::new(), {
+        let mut data = recolith_storage::RecordData::new();
+        data.insert(
+            FieldId::new(1),
+            recolith_storage::Value::String("alex".to_owned()),
+        );
+        data.insert(FieldId::new(2), recolith_storage::Value::U32(10));
+        data
+    }))
+}
+
+/// Writes through a quorum-enforced leader, retrying while followers are
+/// still catching up with the newest lease.
+async fn put_with_lease_retry(client: &mut Client, player: u64) {
+    for _ in 0..150 {
+        match client.document_put(&profile_put(player)).await {
+            Ok(_) => return,
+            Err(recolith_client::ClientError::Server { status, .. })
+                if status == recolith_protocol::messages::status::LEASE_LOST =>
+            {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            Err(error) => panic!("unexpected write failure: {error}"),
+        }
+    }
+    panic!("write {player} never cleared the lease quorum");
+}
+
+#[tokio::test]
+async fn lease_quorum_fences_partitioned_leader_in_failover() {
+    let listener_a = TcpListener::bind("127.0.0.1:0").await.expect("bind a");
+    let listener_b = TcpListener::bind("127.0.0.1:0").await.expect("bind b");
+    let listener_c = TcpListener::bind("127.0.0.1:0").await.expect("bind c");
+    let address_a = listener_a.local_addr().expect("address a").to_string();
+    let address_b = listener_b.local_addr().expect("address b").to_string();
+    let address_c = listener_c.local_addr().expect("address c").to_string();
+
+    let leader_store = Arc::new(
+        DocumentStore::new(
+            Arc::new(triple_catalog(&address_a, &address_b, &address_c)),
+            Arc::new(MemoryBackend::new()),
+        )
+        .with_local_backend_id(BackendId::new(1))
+        .with_lease_quorum(true),
+    );
+    let node_b = Arc::new(
+        DocumentStore::new(
+            Arc::new(triple_catalog(&address_a, &address_b, &address_c)),
+            Arc::new(MemoryBackend::new()),
+        )
+        .with_local_backend_id(BackendId::new(2))
+        .with_lease_quorum(true),
+    );
+    let node_c = Arc::new(
+        DocumentStore::new(
+            Arc::new(triple_catalog(&address_a, &address_b, &address_c)),
+            Arc::new(MemoryBackend::new()),
+        )
+        .with_local_backend_id(BackendId::new(3))
+        .with_lease_quorum(true),
+    );
+
+    // Node A: only the network dies; the store and its heartbeat stay alive
+    // on the partitioned side.
+    let serve_a = tokio::spawn(serve(
+        listener_a,
+        ServerConfig::new(address_a.parse().expect("addr a")),
+        Arc::clone(&leader_store),
+    ));
+    let heartbeat = tokio::spawn(run_lease_heartbeat(
+        Arc::clone(&leader_store),
+        1,
+        2,
+        Arc::new(ServerMetrics::new()),
+    ));
+    // Every node runs a heartbeat in production; it only writes once the
+    // node's catalog says it leads, which matters after promotion.
+    let heartbeat_b = tokio::spawn(run_lease_heartbeat(
+        Arc::clone(&node_b),
+        1,
+        2,
+        Arc::new(ServerMetrics::new()),
+    ));
+    let heartbeat_c = tokio::spawn(run_lease_heartbeat(
+        Arc::clone(&node_c),
+        1,
+        2,
+        Arc::new(ServerMetrics::new()),
+    ));
+    let mut config_b = ServerConfig::new(address_b.parse().expect("addr b"));
+    config_b.leader_proxy = Some(address_a.clone());
+    let serve_b = tokio::spawn(serve(listener_b, config_b, Arc::clone(&node_b)));
+    tokio::spawn(run_replication_follower(
+        Arc::clone(&node_b),
+        vec![address_a.clone()],
+        None,
+        30,
+        Arc::new(ServerMetrics::new()),
+    ));
+    tokio::spawn(run_lease_monitor(
+        Arc::clone(&node_b),
+        1,
+        true,
+        Arc::new(ServerMetrics::new()),
+    ));
+    let mut config_c = ServerConfig::new(address_c.parse().expect("addr c"));
+    config_c.leader_proxy = Some(address_a.clone());
+    let serve_c = tokio::spawn(serve(listener_c, config_c, Arc::clone(&node_c)));
+    tokio::spawn(run_replication_follower(
+        Arc::clone(&node_c),
+        vec![address_a.clone(), address_b.clone()],
+        None,
+        30,
+        Arc::new(ServerMetrics::new()),
+    ));
+
+    // Healthy phase: writes clear quorum once the followers fetch the first
+    // lease entry and report their cursors.
+    let mut leader_client = Client::connect(ClientConfig::new(address_a.clone()))
+        .await
+        .expect("leader client");
+    for player in 1..=5_u64 {
+        put_with_lease_retry(&mut leader_client, player).await;
+    }
+    wait_for_document(&node_b, 5).await;
+    wait_for_document(&node_c, 5).await;
+
+    // Partition: the followers stop reporting while A's heartbeats continue.
+    serve_a.abort();
+    let _ = leader_client.close().await;
+
+    let mut fenced = false;
+    for _ in 0..200 {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        if matches!(
+            leader_store.write(&profile_write(10)),
+            Err(DocumentError::LeaseQuorumLost {
+                quorum: 2,
+                acked: 1,
+                ..
+            })
+        ) {
+            fenced = true;
+            break;
+        }
+    }
+    assert!(
+        fenced,
+        "the partitioned leader must be fenced once its lease outruns the \
+         followers' cursors"
+    );
+
+    // The majority side promotes and keeps serving writes.
+    let mut promoted = false;
+    for _ in 0..200 {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let leads = node_b
+            .catalog_snapshot()
+            .expect("snapshot b")
+            .replica_sets
+            .get(&BucketId::new(1))
+            .map(|set| set.leader() == BackendId::new(2))
+            .unwrap_or(false);
+        if leads {
+            promoted = true;
+            break;
+        }
+    }
+    assert!(promoted, "node B never auto-promoted");
+
+    let mut client_b = Client::connect(ClientConfig::new(address_b.clone()))
+        .await
+        .expect("client b");
+    for player in 6..=8_u64 {
+        put_with_lease_retry(&mut client_b, player).await;
+    }
+
+    let mut converged = false;
+    for _ in 0..200 {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let leads = node_c
+            .catalog_snapshot()
+            .expect("snapshot c")
+            .replica_sets
+            .get(&BucketId::new(1))
+            .map(|set| set.leader() == BackendId::new(2))
+            .unwrap_or(false);
+        let has_post = node_c
+            .bucket_get(
+                BucketId::new(1),
+                PartitionId::new(0),
+                FragmentId::new(1),
+                &document_key(8),
+                b"",
+            )
+            .expect("read c")
+            .is_some();
+        if leads && has_post {
+            converged = true;
+            break;
+        }
+    }
+    assert!(converged, "node C never converged on the promoted leader");
+
+    client_b.close().await.expect("close b");
+    serve_b.abort();
+    serve_c.abort();
+    heartbeat.abort();
+    heartbeat_b.abort();
+    heartbeat_c.abort();
 }

@@ -1,6 +1,6 @@
 //! In-process document operations over catalog metadata and a backend.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::fmt;
 use std::ops::Bound;
 use std::path::PathBuf;
@@ -45,6 +45,7 @@ const REPLICATION_LOG_PREFIX: &[u8] = b"\0recolith/repllog/";
 const REPLICATION_CURSOR_KEY: &[u8] = b"\0recolith/replcursor";
 const REPLICATION_FOLLOWER_PREFIX: &[u8] = b"\0recolith/replfollow/";
 const REPLICATION_COMPACTED_KEY: &[u8] = b"\0recolith/replcompacted";
+const REPLICATION_SOURCE_KEY: &[u8] = b"\0recolith/replsource";
 const LEASE_PREFIX: &[u8] = b"\0recolith/repllease/";
 
 /// Builds the backend key holding one bucket's leader lease record.
@@ -495,7 +496,7 @@ pub struct DocumentStore<B: StorageBackend> {
     log_count: AtomicU64,
     max_log_entries: u64,
     lease_quorum: bool,
-    lease_positions: Mutex<HashMap<BucketId, u64>>,
+    lease_positions: Mutex<HashMap<BucketId, VecDeque<u64>>>,
 }
 
 impl<B: StorageBackend> DocumentStore<B> {
@@ -687,9 +688,14 @@ impl<B: StorageBackend> DocumentStore<B> {
         replica_set: &recolith_catalog::ReplicaSet,
     ) -> Result<(), DocumentError> {
         let quorum = replica_set.members().len() / 2 + 1;
+        // The oldest of the last two lease positions: followers get a full
+        // heartbeat interval to acknowledge the newest one, so a write never
+        // fails transiently while the follower fleet keeps up.
         let lease_ts = {
             let positions = self.lease_positions.lock().map_err(|_| lock_error())?;
-            positions.get(&bucket_id).copied()
+            positions
+                .get(&bucket_id)
+                .and_then(|history| history.front().copied())
         };
         let Some(lease_ts) = lease_ts else {
             return Err(DocumentError::LeaseQuorumLost {
@@ -3021,7 +3027,9 @@ impl<B: StorageBackend> DocumentStore<B> {
     }
 
     /// Persists one lease record and its replication entry atomically and
-    /// records the entry's position for quorum checks.
+    /// records the entry's position for quorum checks. The two most recent
+    /// positions are kept: quorum checks use the older one so followers
+    /// have a full heartbeat interval to acknowledge before fencing.
     pub(crate) fn capture_replication_lease(
         &self,
         bucket_id: BucketId,
@@ -3029,10 +3037,12 @@ impl<B: StorageBackend> DocumentStore<B> {
         expiry_micros: u64,
     ) -> Result<u64, DocumentError> {
         let commit_ts = capture_replication_lease(self, bucket_id, backend_id, expiry_micros)?;
-        self.lease_positions
-            .lock()
-            .map_err(|_| lock_error())?
-            .insert(bucket_id, commit_ts.get());
+        let mut positions = self.lease_positions.lock().map_err(|_| lock_error())?;
+        let history = positions.entry(bucket_id).or_default();
+        history.push_back(commit_ts.get());
+        while history.len() > 2 {
+            history.pop_front();
+        }
 
         Ok(commit_ts.get())
     }
@@ -3056,6 +3066,55 @@ impl<B: StorageBackend> DocumentStore<B> {
         self.clock.observe(self.backend.as_ref(), head_commit_ts)?;
 
         Ok(())
+    }
+
+    /// Returns the persisted replication source backend identifier, if any.
+    ///
+    /// The follower worker persists it after a successful fetch so a restart
+    /// can resume incrementally from the cursor instead of re-seeding.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DocumentError`] for backend failures.
+    pub fn replication_source(&self) -> Result<Option<u64>, DocumentError> {
+        let storage = self.backend.snapshot()?;
+        let Some(value) = storage.get(REPLICATION_SOURCE_KEY)? else {
+            return Ok(None);
+        };
+        if value.len() != 8 {
+            return Ok(None);
+        }
+
+        Ok(Some(u64::from_be_bytes(
+            value[..8].try_into().expect("eight bytes"),
+        )))
+    }
+
+    /// Persists the replication source backend identifier.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DocumentError`] for backend failures.
+    pub fn record_replication_source(&self, backend_id: u64) -> Result<(), DocumentError> {
+        let mut transaction = self.backend.begin(TxnOptions::default())?;
+        transaction.put(REPLICATION_SOURCE_KEY, backend_id.to_be_bytes().to_vec());
+        transaction.commit()?;
+
+        Ok(())
+    }
+
+    /// Resolves the backend identifier registered with `address`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DocumentError`] if the catalog lock is poisoned.
+    pub fn backend_id_for_address(&self, address: &str) -> Result<Option<u64>, DocumentError> {
+        let snapshot = self.catalog_snapshot()?;
+        Ok(snapshot
+            .backends
+            .values()
+            .find(|descriptor| descriptor.address() == address)
+            .map(|descriptor| descriptor.backend_id().get()))
     }
 
     fn store_replication_cursor(&self, commit_ts: u64, sequence: u16) -> Result<(), DocumentError> {
