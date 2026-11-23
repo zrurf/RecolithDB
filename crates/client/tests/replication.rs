@@ -1613,3 +1613,165 @@ async fn worker_seeds_from_an_empty_leader() {
 
     leader_client.close().await.expect("close");
 }
+
+#[tokio::test]
+async fn partitioned_leader_self_heals_through_the_rotation_probe() {
+    let listener_a = TcpListener::bind("127.0.0.1:0").await.expect("bind a");
+    let listener_b = TcpListener::bind("127.0.0.1:0").await.expect("bind b");
+    let listener_c = TcpListener::bind("127.0.0.1:0").await.expect("bind c");
+    let address_a = listener_a.local_addr().expect("address a").to_string();
+    let address_b = listener_b.local_addr().expect("address b").to_string();
+    let address_c = listener_c.local_addr().expect("address c").to_string();
+
+    let leader_store = Arc::new(
+        DocumentStore::new(
+            Arc::new(triple_catalog(&address_a, &address_b, &address_c)),
+            Arc::new(MemoryBackend::new()),
+        )
+        .with_local_backend_id(BackendId::new(1)),
+    );
+    let node_b = Arc::new(
+        DocumentStore::new(
+            Arc::new(triple_catalog(&address_a, &address_b, &address_c)),
+            Arc::new(MemoryBackend::new()),
+        )
+        .with_local_backend_id(BackendId::new(2)),
+    );
+    let node_c = Arc::new(
+        DocumentStore::new(
+            Arc::new(triple_catalog(&address_a, &address_b, &address_c)),
+            Arc::new(MemoryBackend::new()),
+        )
+        .with_local_backend_id(BackendId::new(3)),
+    );
+
+    // Node A's worker keeps running on the partitioned side: at Local
+    // resolution it only probes the seeds, so it discovers the rotation
+    // once the majority side promotes.
+    let serve_a = tokio::spawn(serve(
+        listener_a,
+        ServerConfig::new(address_a.parse().expect("addr a")),
+        Arc::clone(&leader_store),
+    ));
+    let heartbeat = tokio::spawn(run_lease_heartbeat(
+        Arc::clone(&leader_store),
+        1,
+        2,
+        Arc::new(ServerMetrics::new()),
+    ));
+    tokio::spawn(run_replication_follower(
+        Arc::clone(&leader_store),
+        vec![address_b.clone(), address_c.clone()],
+        None,
+        30,
+        Arc::new(ServerMetrics::new()),
+    ));
+    let mut config_b = ServerConfig::new(address_b.parse().expect("addr b"));
+    config_b.leader_proxy = Some(address_a.clone());
+    let serve_b = tokio::spawn(serve(listener_b, config_b, Arc::clone(&node_b)));
+    tokio::spawn(run_replication_follower(
+        Arc::clone(&node_b),
+        vec![address_a.clone()],
+        None,
+        30,
+        Arc::new(ServerMetrics::new()),
+    ));
+    tokio::spawn(run_lease_monitor(
+        Arc::clone(&node_b),
+        1,
+        true,
+        Arc::new(ServerMetrics::new()),
+    ));
+    let mut config_c = ServerConfig::new(address_c.parse().expect("addr c"));
+    config_c.leader_proxy = Some(address_a.clone());
+    let serve_c = tokio::spawn(serve(listener_c, config_c, Arc::clone(&node_c)));
+    tokio::spawn(run_replication_follower(
+        Arc::clone(&node_c),
+        vec![address_a.clone(), address_b.clone()],
+        None,
+        30,
+        Arc::new(ServerMetrics::new()),
+    ));
+
+    let mut leader_client = Client::connect(ClientConfig::new(address_a.clone()))
+        .await
+        .expect("leader client");
+    for player in 1..=5_u64 {
+        leader_client
+            .document_put(&profile_put(player))
+            .await
+            .expect("leader put");
+    }
+    wait_for_document(&node_b, 5).await;
+    wait_for_document(&node_c, 5).await;
+
+    // Node A's network dies while its store, worker, and heartbeat stay up.
+    serve_a.abort();
+    let _ = leader_client.close().await;
+
+    // The majority side promotes and keeps serving writes.
+    let mut promoted = false;
+    for _ in 0..200 {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let leads = node_b
+            .catalog_snapshot()
+            .expect("snapshot b")
+            .replica_sets
+            .get(&BucketId::new(1))
+            .map(|set| set.leader() == BackendId::new(2))
+            .unwrap_or(false);
+        if leads {
+            promoted = true;
+            break;
+        }
+    }
+    assert!(promoted, "node B never auto-promoted");
+
+    let mut client_b = Client::connect(ClientConfig::new(address_b.clone()))
+        .await
+        .expect("client b");
+    for player in 6..=8_u64 {
+        client_b
+            .document_put(&profile_put(player))
+            .await
+            .expect("write on promoted leader");
+    }
+    wait_for_document(&node_c, 8).await;
+
+    // Node A's probe adopts the newer catalog, re-seeds from the promoted
+    // leader, and converges without operator intervention.
+    let mut healed = false;
+    for _ in 0..400 {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let leads = leader_store
+            .catalog_snapshot()
+            .expect("snapshot a")
+            .replica_sets
+            .get(&BucketId::new(1))
+            .map(|set| set.leader() == BackendId::new(2))
+            .unwrap_or(false);
+        let has_post = leader_store
+            .bucket_get(
+                BucketId::new(1),
+                PartitionId::new(0),
+                FragmentId::new(1),
+                &document_key(8),
+                b"",
+            )
+            .expect("read a")
+            .is_some();
+        if leads && has_post {
+            healed = true;
+            break;
+        }
+    }
+    assert!(
+        healed,
+        "the partitioned leader never converged on the promoted leader"
+    );
+
+    client_b.close().await.expect("close b");
+    serve_b.abort();
+    serve_c.abort();
+    heartbeat.abort();
+}

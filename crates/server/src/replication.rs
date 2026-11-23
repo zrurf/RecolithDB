@@ -12,6 +12,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use prost::Message as _;
 use recolith_backend::StorageBackend;
 use recolith_client::ClientError;
 use recolith_protocol::messages::ReplicationFetchRequest;
@@ -33,6 +34,67 @@ pub fn replication_backoff_ms(base_ms: u64, failures: u32) -> u64 {
         .saturating_mul(1_u64 << shift)
         .min(60_000)
         .max(base_ms)
+}
+
+/// How often the Local-resolution probe runs, in poll ticks. At the default
+/// 500 ms poll this probes every 5 seconds.
+const PROBE_EVERY_TICKS: u32 = 10;
+
+/// Probes the configured seeds for a catalog generation newer than the
+/// local one and adopts the newer snapshot.
+///
+/// Returns whether a newer catalog was adopted. A seed at or behind the
+/// local generation is discarded untouched — applying its data page would
+/// overwrite newer local records with stale ones.
+async fn probe_rotation<B: StorageBackend>(
+    store: &DocumentStore<B>,
+    seeds: &[String],
+    auth_token: &Option<Vec<u8>>,
+) -> bool {
+    let local_generation = store.catalog_generation().get();
+    for seed in seeds {
+        let mut config = recolith_client::ClientConfig::new(seed.clone());
+        config.auth_token = auth_token.clone();
+        let mut client = match recolith_client::Client::connect(config).await {
+            Ok(client) => client,
+            Err(_) => continue,
+        };
+        let probe = ReplicationFetchRequest {
+            meta: None,
+            since_commit_ts: 0,
+            since_sequence: 0,
+            limit: 500,
+            seed: true,
+            seed_after: Vec::new(),
+        };
+        let outcome = client.replication_fetch(&probe).await;
+        let _ = client.close().await;
+        let Ok(response) = outcome else {
+            continue;
+        };
+        // The first seed page always opens with the source's catalog
+        // snapshot.
+        let Some(entry) = response.entries.iter().find(|entry| entry.catalog) else {
+            continue;
+        };
+        let Ok(data) =
+            recolith_protocol::messages::CatalogSnapshotData::decode(entry.payload.as_slice())
+        else {
+            continue;
+        };
+        if data.generation <= local_generation {
+            continue;
+        }
+        match store.replicate_apply(&response.entries) {
+            Ok(_) => return true,
+            Err(error) => {
+                tracing::warn!(%error, "rotation probe apply failed");
+                return false;
+            }
+        }
+    }
+
+    false
 }
 
 /// Polls the current leader for replication entries and applies them locally.
@@ -58,6 +120,7 @@ pub async fn run_replication_follower<B: StorageBackend>(
     let mut source_identity: Option<u64> = None;
     let mut failures = 0_u32;
     let mut seed_needed = false;
+    let mut ticks_until_probe = 0_u32;
     loop {
         tokio::time::sleep(Duration::from_millis(replication_backoff_ms(
             poll_interval_ms,
@@ -74,13 +137,24 @@ pub async fn run_replication_follower<B: StorageBackend>(
         if resolution == LeaderResolution::Local {
             // This backend leads the catalog's replica sets; its own log is
             // authoritative and polling is unnecessary. Reads on the leader
-            // are never staleness-bounded.
+            // are never staleness-bounded. A low-frequency probe catches a
+            // rotation this backend missed — for example after returning
+            // from a partition — by comparing catalog generations with the
+            // configured seeds and adopting a newer snapshot, which turns
+            // this backend back into a follower of the new leader.
             if let Some((mut client, _)) = connection.take() {
                 let _ = client.close().await;
             }
             store.mark_replication_follower(false);
             store.mark_read_fresh();
             failures = 0;
+            ticks_until_probe = ticks_until_probe.saturating_sub(1);
+            if ticks_until_probe == 0 {
+                ticks_until_probe = PROBE_EVERY_TICKS;
+                if probe_rotation(&store, &seeds, &auth_token).await {
+                    tracing::info!("adopted a newer catalog through the rotation probe");
+                }
+            }
             continue;
         }
         let mut candidates = Vec::new();
