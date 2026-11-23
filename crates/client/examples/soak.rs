@@ -92,6 +92,33 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let server = tokio::spawn(serve(listener, config, store));
     let endpoint = address.to_string();
 
+    // `SOAK_FOLLOWER=1` replicates the workload to a second node so the
+    // numbers include the replication capture and apply costs.
+    let follower_active = env_flag("SOAK_FOLLOWER");
+    if follower_active {
+        let follower_dir = bench_dir("soak-fjall-follower");
+        let follower_backend = Arc::new(FjallBackend::open(&follower_dir)?);
+        let follower_store = Arc::new(
+            DocumentStore::new(Arc::new(recolith_testkit::game_catalog()), follower_backend)
+                .with_local_backend_id(recolith_common::BackendId::new(2)),
+        );
+        let follower_listener = TcpListener::bind("127.0.0.1:0").await?;
+        let follower_address = follower_listener.local_addr()?;
+        tokio::spawn(serve(
+            follower_listener,
+            ServerConfig::new(follower_address),
+            Arc::clone(&follower_store),
+        ));
+        tokio::spawn(recolith_server::run_replication_follower(
+            Arc::clone(&follower_store),
+            vec![endpoint.clone()],
+            None,
+            env_u64("SOAK_POLL_MS", 500),
+            Arc::new(ServerMetrics::new()),
+        ));
+        println!("follower: {}", follower_address);
+    }
+
     let started = Instant::now();
     let mut tasks = JoinSet::new();
     for worker in 0..clients {
@@ -102,7 +129,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         samples.extend(joined??);
     }
     let elapsed = started.elapsed();
-    wait_for_idle(&metrics).await;
+    wait_for_idle(&metrics, if follower_active { 1 } else { 0 }).await;
 
     server.abort();
     let _ = server.await;
@@ -319,9 +346,9 @@ fn percentile(values: &[u64], percentile: usize) -> u64 {
     sorted[index] / 1_000
 }
 
-async fn wait_for_idle(metrics: &ServerMetrics) {
+async fn wait_for_idle(metrics: &ServerMetrics, background: u64) {
     for _ in 0..200 {
-        if metrics.snapshot().active_sessions == 0 {
+        if metrics.snapshot().active_sessions <= background {
             return;
         }
         tokio::time::sleep(Duration::from_millis(20)).await;
@@ -338,6 +365,12 @@ fn env_u64(name: &str, default: u64) -> u64 {
         .ok()
         .and_then(|value| value.parse().ok())
         .unwrap_or(default)
+}
+
+fn env_flag(name: &str) -> bool {
+    std::env::var(name)
+        .map(|value| value == "1" || value.eq_ignore_ascii_case("true"))
+        .unwrap_or(false)
 }
 
 fn bench_dir(label: &str) -> std::path::PathBuf {
