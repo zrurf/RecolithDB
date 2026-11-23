@@ -52,6 +52,9 @@ const REPLICATION_COMPACTED_KEY: &[u8] = b"\0recolith/replcompacted";
 const REPLICATION_SOURCE_KEY: &[u8] = b"\0recolith/replsource";
 const LEASE_PREFIX: &[u8] = b"\0recolith/repllease/";
 const LEASE_VIEW_PREFIX: &[u8] = b"\0recolith/replview/";
+/// Minimum spacing between leader-side cursor persistence and log
+/// compaction passes triggered by follower reports.
+const REPORT_GATE_MS: u64 = 1_000;
 
 /// Builds the backend key holding one bucket's leader lease record.
 pub(crate) fn lease_record_key(bucket_id: BucketId) -> Vec<u8> {
@@ -526,6 +529,8 @@ pub struct DocumentStore<B: StorageBackend> {
     compacted_through: Mutex<Option<(u64, u16)>>,
     log_count: AtomicU64,
     max_log_entries: u64,
+    report_persist_at_ms: AtomicU64,
+    report_compact_at_ms: AtomicU64,
     lease_quorum: bool,
     lease_positions: Mutex<HashMap<BucketId, VecDeque<u64>>>,
     read_staleness: Duration,
@@ -559,6 +564,8 @@ impl<B: StorageBackend> DocumentStore<B> {
             compacted_through: Mutex::new(compacted_through),
             log_count: AtomicU64::new(0),
             max_log_entries: 0,
+            report_persist_at_ms: AtomicU64::new(0),
+            report_compact_at_ms: AtomicU64::new(0),
             lease_quorum: false,
             lease_positions: Mutex::new(HashMap::new()),
             read_staleness: Duration::ZERO,
@@ -2719,8 +2726,13 @@ impl<B: StorageBackend> DocumentStore<B> {
     /// Records a follower's applied cursor and prunes log entries that every
     /// reporting follower has consumed.
     ///
-    /// Cursors are in-memory: a leader restart pauses compaction until the
-    /// followers report again, and the log simply grows in the meantime.
+    /// The in-memory cursor updates on every report — lease quorum checks
+    /// and leader views read it — while the persisted cursor and log
+    /// compaction are gated to once per second: aggressive poll intervals
+    /// otherwise turn each report into backend transactions that compete
+    /// with client writes. A restart therefore resumes compaction from a
+    /// cursor at most one second behind, which only retains extra log
+    /// entries.
     ///
     /// # Errors
     ///
@@ -2744,17 +2756,36 @@ impl<B: StorageBackend> DocumentStore<B> {
                 });
             }
         }
-        persist_replication_follower_cursor(
-            self.backend.as_ref(),
-            follower_backend_id,
-            commit_ts,
-            sequence,
-        )?;
         {
             let mut cursors = self.replication_cursors.lock().map_err(|_| lock_error())?;
             cursors.insert(follower_backend_id, (commit_ts, sequence));
         }
-        self.compact_replication_log()
+        if self.gate_elapsed(&self.report_persist_at_ms, REPORT_GATE_MS) {
+            persist_replication_follower_cursor(
+                self.backend.as_ref(),
+                follower_backend_id,
+                commit_ts,
+                sequence,
+            )?;
+        }
+        if self.gate_elapsed(&self.report_compact_at_ms, REPORT_GATE_MS) {
+            return self.compact_replication_log();
+        }
+
+        Ok(0)
+    }
+
+    /// Runs a gated action at most once per `window_ms`, updating the gate
+    /// to the current wall clock.
+    fn gate_elapsed(&self, gate: &AtomicU64, window_ms: u64) -> bool {
+        let now = current_micros() / 1_000;
+        let last = gate.load(Ordering::Relaxed);
+        if now.saturating_sub(last) < window_ms {
+            return false;
+        }
+        gate.store(now, Ordering::Relaxed);
+
+        true
     }
 
     /// Returns the reported follower cursors as
@@ -2841,9 +2872,17 @@ impl<B: StorageBackend> DocumentStore<B> {
         let _gate = self.data_gate.read().map_err(|_| lock_error())?;
         let mut stats = ReplicationApplyStats::default();
         let mut last: Option<(u64, u16)> = None;
+        // Consecutive data entries share one write transaction: a poll batch
+        // or seed page commits once instead of once per entry, which matters
+        // at aggressive poll intervals and during bulk seeding. Catalog and
+        // lease entries keep their own transactions.
+        let mut batch: Option<LocalWritePath<B>> = None;
 
         for entry in entries {
             if entry.lease {
+                if let Some(path) = batch.take() {
+                    path.commit()?;
+                }
                 match self.apply_replication_lease(entry) {
                     Ok(()) => stats.leases += 1,
                     Err(ApplySkip::Transient(error)) => {
@@ -2858,6 +2897,9 @@ impl<B: StorageBackend> DocumentStore<B> {
                 continue;
             }
             if entry.catalog {
+                if let Some(path) = batch.take() {
+                    path.commit()?;
+                }
                 match self.apply_replication_catalog(entry) {
                     Ok(()) => {
                         stats.catalogs += 1;
@@ -2874,8 +2916,14 @@ impl<B: StorageBackend> DocumentStore<B> {
                 }
                 continue;
             }
-            let outcome = self.apply_replication_entry(entry);
-            match outcome {
+            if batch.is_none() {
+                batch = Some(LocalWritePath::begin_unclocked(
+                    self.backend.as_ref(),
+                    TxnOptions::default(),
+                )?);
+            }
+            let path = batch.as_mut().expect("batch opened above");
+            match self.apply_replication_entry(path, entry) {
                 Ok(()) => {
                     if entry.deleted {
                         stats.deletes += 1;
@@ -2886,7 +2934,11 @@ impl<B: StorageBackend> DocumentStore<B> {
                 }
                 Err(ApplySkip::Transient(error)) => {
                     // The cursor must not advance past an entry that may
-                    // still succeed: the batch aborts and the caller retries.
+                    // still succeed: the batch rolls back and the caller
+                    // retries.
+                    if let Some(path) = batch.take() {
+                        path.rollback();
+                    }
                     return Err(error);
                 }
                 Err(ApplySkip::Skip(reason)) => {
@@ -2895,6 +2947,9 @@ impl<B: StorageBackend> DocumentStore<B> {
                     tracing::debug!(bucket = entry.bucket_id, %reason, "replication entry skipped");
                 }
             }
+        }
+        if let Some(path) = batch.take() {
+            path.commit()?;
         }
 
         if let Some((commit_ts, sequence)) = last {
@@ -2940,7 +2995,11 @@ impl<B: StorageBackend> DocumentStore<B> {
         Ok(())
     }
 
-    fn apply_replication_entry(&self, entry: &ReplicationEntry) -> Result<(), ApplySkip> {
+    fn apply_replication_entry(
+        &self,
+        path: &mut LocalWritePath<B>,
+        entry: &ReplicationEntry,
+    ) -> Result<(), ApplySkip> {
         let snapshot = self
             .catalog()
             .snapshot()
@@ -2972,15 +3031,11 @@ impl<B: StorageBackend> DocumentStore<B> {
         );
 
         if entry.deleted {
-            let mut path =
-                LocalWritePath::begin_unclocked(self.backend.as_ref(), TxnOptions::default())
-                    .map_err(|error| ApplySkip::Transient(error.into()))?;
             let existed = path
                 .get_raw(&key)
                 .map_err(|error| ApplySkip::Transient(error.into()))?
                 .is_some();
             if !existed {
-                path.rollback();
                 return Ok(());
             }
             let mut updates = Vec::new();
@@ -3010,8 +3065,6 @@ impl<B: StorageBackend> DocumentStore<B> {
             }
             path.delete_fragment(&key, &updates)
                 .map_err(|error| ApplySkip::Transient(error.into()))?;
-            path.commit()
-                .map_err(|error| ApplySkip::Transient(error.into()))?;
 
             return Ok(());
         }
@@ -3033,9 +3086,6 @@ impl<B: StorageBackend> DocumentStore<B> {
         };
         let data = decode_fields(&decode_schema, &entry.payload)
             .map_err(|error| ApplySkip::Skip(error.to_string()))?;
-        let mut path =
-            LocalWritePath::begin_unclocked(self.backend.as_ref(), TxnOptions::default())
-                .map_err(|error| ApplySkip::Transient(error.into()))?;
         let old = if managed {
             match path
                 .get_raw(&key)
@@ -3082,7 +3132,7 @@ impl<B: StorageBackend> DocumentStore<B> {
             .map_err(|error| ApplySkip::Transient(error.into()))?;
         if entry.ttl_seconds > 0 && entry.collection_id != 0 {
             apply_ttl(
-                &mut path,
+                path,
                 CollectionId::new(entry.collection_id),
                 PartitionId::new(entry.partition),
                 &entry.document_key,
@@ -3092,8 +3142,6 @@ impl<B: StorageBackend> DocumentStore<B> {
             .map_err(ApplySkip::Transient)?;
         }
         path.write_fragments_at(&[write], commit_ts)
-            .map_err(|error| ApplySkip::Transient(error.into()))?;
-        path.commit()
             .map_err(|error| ApplySkip::Transient(error.into()))?;
 
         Ok(())
