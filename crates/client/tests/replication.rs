@@ -714,6 +714,7 @@ async fn follower_converges_to_promoted_leader_after_failover() {
         Arc::clone(&node_b),
         1,
         true,
+        None,
         Arc::new(ServerMetrics::new()),
     ));
     // Node C: the worker knows both seeds so it can converge on the
@@ -1029,6 +1030,7 @@ async fn three_node_fjall_failover_soak() {
         Arc::clone(&node_b),
         1,
         true,
+        None,
         Arc::new(ServerMetrics::new()),
     ));
     let mut config_c = ServerConfig::new(address_c.parse().expect("addr c"));
@@ -1450,6 +1452,7 @@ async fn lease_quorum_fences_partitioned_leader_in_failover() {
         Arc::clone(&node_b),
         1,
         true,
+        None,
         Arc::new(ServerMetrics::new()),
     ));
     let mut config_c = ServerConfig::new(address_c.parse().expect("addr c"));
@@ -1680,6 +1683,7 @@ async fn partitioned_leader_self_heals_through_the_rotation_probe() {
         Arc::clone(&node_b),
         1,
         true,
+        None,
         Arc::new(ServerMetrics::new()),
     ));
     let mut config_c = ServerConfig::new(address_c.parse().expect("addr c"));
@@ -1910,4 +1914,146 @@ async fn write_quorum_times_out_without_a_majority() {
     );
 
     client.close().await.expect("close");
+}
+
+#[tokio::test]
+async fn vote_round_defers_the_lagging_follower_to_the_caught_up_one() {
+    let listener_a = TcpListener::bind("127.0.0.1:0").await.expect("bind a");
+    let listener_b = TcpListener::bind("127.0.0.1:0").await.expect("bind b");
+    let listener_c = TcpListener::bind("127.0.0.1:0").await.expect("bind c");
+    let address_a = listener_a.local_addr().expect("address a").to_string();
+    let address_b = listener_b.local_addr().expect("address b").to_string();
+    let address_c = listener_c.local_addr().expect("address c").to_string();
+
+    let leader_store = Arc::new(
+        DocumentStore::new(
+            Arc::new(triple_catalog(&address_a, &address_b, &address_c)),
+            Arc::new(MemoryBackend::new()),
+        )
+        .with_local_backend_id(BackendId::new(1)),
+    );
+    let node_b = Arc::new(
+        DocumentStore::new(
+            Arc::new(triple_catalog(&address_a, &address_b, &address_c)),
+            Arc::new(MemoryBackend::new()),
+        )
+        .with_local_backend_id(BackendId::new(2)),
+    );
+    let node_c = Arc::new(
+        DocumentStore::new(
+            Arc::new(triple_catalog(&address_a, &address_b, &address_c)),
+            Arc::new(MemoryBackend::new()),
+        )
+        .with_local_backend_id(BackendId::new(3)),
+    );
+
+    let serve_a = tokio::spawn(serve(
+        listener_a,
+        ServerConfig::new(address_a.parse().expect("addr a")),
+        Arc::clone(&leader_store),
+    ));
+    let heartbeat = tokio::spawn(run_lease_heartbeat(
+        Arc::clone(&leader_store),
+        1,
+        2,
+        Arc::new(ServerMetrics::new()),
+    ));
+    tokio::spawn(serve(
+        listener_b,
+        ServerConfig::new(address_b.parse().expect("addr b")),
+        Arc::clone(&node_b),
+    ));
+    let worker_b = tokio::spawn(run_replication_follower(
+        Arc::clone(&node_b),
+        vec![address_a.clone()],
+        None,
+        30,
+        Arc::new(ServerMetrics::new()),
+    ));
+    tokio::spawn(run_lease_monitor(
+        Arc::clone(&node_b),
+        1,
+        true,
+        None,
+        Arc::new(ServerMetrics::new()),
+    ));
+    tokio::spawn(serve(
+        listener_c,
+        ServerConfig::new(address_c.parse().expect("addr c")),
+        Arc::clone(&node_c),
+    ));
+    tokio::spawn(run_replication_follower(
+        Arc::clone(&node_c),
+        vec![address_a.clone()],
+        None,
+        30,
+        Arc::new(ServerMetrics::new()),
+    ));
+    tokio::spawn(run_lease_monitor(
+        Arc::clone(&node_c),
+        1,
+        true,
+        None,
+        Arc::new(ServerMetrics::new()),
+    ));
+
+    let mut leader_client = Client::connect(ClientConfig::new(address_a.clone()))
+        .await
+        .expect("leader client");
+    for player in 1..=5_u64 {
+        leader_client
+            .document_put(&profile_put(player))
+            .await
+            .expect("leader put");
+    }
+    wait_for_document(&node_b, 5).await;
+    wait_for_document(&node_c, 5).await;
+
+    // Freeze follower B while C keeps replicating, so the live vote round
+    // sees B strictly behind C.
+    worker_b.abort();
+    for player in 6..=8_u64 {
+        leader_client
+            .document_put(&profile_put(player))
+            .await
+            .expect("leader put");
+    }
+    wait_for_document(&node_c, 8).await;
+
+    // The leader fails: the vote round must promote C, not B.
+    serve_a.abort();
+    let _ = leader_client.close().await;
+
+    let mut promoted = false;
+    for _ in 0..200 {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let leads = node_c
+            .catalog_snapshot()
+            .expect("snapshot c")
+            .replica_sets
+            .get(&BucketId::new(1))
+            .map(|set| set.leader() == BackendId::new(3))
+            .unwrap_or(false);
+        if leads {
+            promoted = true;
+            break;
+        }
+    }
+    assert!(promoted, "the caught-up follower never promoted");
+
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let leader_b = node_b
+        .catalog_snapshot()
+        .expect("snapshot b")
+        .replica_sets
+        .get(&BucketId::new(1))
+        .map(|set| set.leader())
+        .expect("replica set");
+    assert_ne!(
+        leader_b,
+        BackendId::new(2),
+        "the lagging follower must defer to the caught-up one"
+    );
+
+    heartbeat.abort();
 }

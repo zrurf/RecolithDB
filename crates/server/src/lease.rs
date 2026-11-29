@@ -15,6 +15,9 @@ use recolith_common::BucketId;
 use crate::document::{DocumentStore, lease_record_key};
 use crate::metrics::ServerMetrics;
 
+/// Bound on one follower's vote-round exchange (connect, query, close).
+const VOTE_ROUND_TIMEOUT_MS: u64 = 500;
+
 fn lease_key(bucket_id: BucketId) -> Vec<u8> {
     lease_record_key(bucket_id)
 }
@@ -110,11 +113,13 @@ pub async fn run_lease_heartbeat<B: StorageBackend>(
 
 /// Follower monitor: periodically checks the lease for every bucket this
 /// backend follows. When the lease expires and `auto_promote` is enabled,
-/// attempts to promote this backend to leader via the catalog alter path.
+/// attempts to promote this backend to leader via the catalog alter path
+/// after a live vote round against the other followers.
 pub async fn run_lease_monitor<B: StorageBackend>(
     store: Arc<DocumentStore<B>>,
     interval_secs: u64,
     auto_promote: bool,
+    auth_token: Option<Vec<u8>>,
     metrics: Arc<ServerMetrics>,
 ) {
     if interval_secs == 0 {
@@ -135,7 +140,7 @@ pub async fn run_lease_monitor<B: StorageBackend>(
         let buckets = follower_buckets(&snapshot, local);
         let now = now_micros();
 
-        for bucket_id in &buckets {
+        'buckets: for bucket_id in &buckets {
             let lease = match read_lease(store.backend(), *bucket_id) {
                 Ok(lease) => lease,
                 Err(error) => {
@@ -204,6 +209,73 @@ pub async fn run_lease_monitor<B: StorageBackend>(
                 Err(error) => {
                     tracing::warn!(%error, "lease monitor: leader view read failed");
                     continue;
+                }
+            }
+            // Live vote round: compare our applied cursor with the other
+            // followers' live cursors right now. The leader's heartbeat view
+            // goes stale the moment it is written, so writes committed after
+            // it are invisible to the view check alone; the live round
+            // closes that window. Unreachable followers cannot be compared
+            // and are skipped — first-writer-wins and the probe/resync flow
+            // reconcile them later.
+            let my_cursor = match store.replication_cursor() {
+                Ok(cursor) => cursor,
+                Err(error) => {
+                    tracing::warn!(%error, "lease monitor: cursor read failed");
+                    continue;
+                }
+            };
+            let Some(replica_set) = snapshot.replica_sets.get(bucket_id) else {
+                continue;
+            };
+            for member in replica_set.members() {
+                let backend = member.backend_id();
+                if backend.get() == local
+                    || member.role() != recolith_catalog::ReplicaRole::Follower
+                {
+                    continue;
+                }
+                let Some(descriptor) = snapshot.backends.get(&backend) else {
+                    continue;
+                };
+                let address = descriptor.address();
+                if address.is_empty() {
+                    continue;
+                }
+                let round = async {
+                    let mut config = recolith_client::ClientConfig::new(address.to_owned());
+                    config.auth_token = auth_token.clone();
+                    let mut client = recolith_client::Client::connect(config).await?;
+                    let request = recolith_protocol::messages::ReplicationCursorRequest {
+                        meta: None,
+                        bucket_id: bucket_id.get(),
+                    };
+                    let response = client.replication_cursor(&request).await?;
+                    client.close().await?;
+                    Ok::<_, recolith_client::ClientError>((
+                        response.commit_ts,
+                        u16::try_from(response.sequence).unwrap_or(u16::MAX),
+                    ))
+                };
+                match tokio::time::timeout(Duration::from_millis(VOTE_ROUND_TIMEOUT_MS), round)
+                    .await
+                {
+                    Ok(Ok(position)) if position > my_cursor => {
+                        tracing::warn!(
+                            bucket = bucket_id.get(),
+                            local_backend = local,
+                            ahead_backend = backend.get(),
+                            "promotion deferred: a live follower holds newer data"
+                        );
+                        continue 'buckets;
+                    }
+                    Ok(Ok(_)) => {}
+                    Ok(Err(error)) => {
+                        tracing::debug!(backend = backend.get(), %error, "vote round failed");
+                    }
+                    Err(_) => {
+                        tracing::debug!(backend = backend.get(), "vote round timed out");
+                    }
                 }
             }
             // Try to promote this backend via the catalog alter path.

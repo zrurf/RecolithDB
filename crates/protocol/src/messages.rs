@@ -64,6 +64,8 @@ pub mod opcode {
     pub const REPLICATE_FETCH: u16 = 0x0096;
     /// Replication cursor report.
     pub const REPLICATE_REPORT: u16 = 0x0097;
+    /// Live applied cursor of one follower bucket.
+    pub const REPLICATE_CURSOR: u16 = 0x0098;
     /// Structured error response.
     pub const ERROR: u16 = 0x0040;
     /// Session shutdown notice.

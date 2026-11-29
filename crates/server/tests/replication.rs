@@ -1372,12 +1372,14 @@ async fn lease_monitor_defers_promotion_to_the_caught_up_follower() {
         Arc::clone(&lagging),
         1,
         true,
+        None,
         Arc::new(ServerMetrics::new()),
     ));
     tokio::spawn(run_lease_monitor(
         Arc::clone(&caught_up),
         1,
         true,
+        None,
         Arc::new(ServerMetrics::new()),
     ));
 

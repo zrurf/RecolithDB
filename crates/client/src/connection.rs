@@ -17,11 +17,12 @@ use recolith_protocol::messages::{
     DocumentDeleteResponse, DocumentGetRequest, DocumentGetResponse, DocumentPutRequest,
     DocumentPutResponse, ErrorResponse, ExplainRequest, ExplainResponse, GoAway, HelloRequest,
     PingRequest, PingResponse, QueryChunk, QueryRequest, QueryResponse, QueryStreamRequest,
-    ReplicationFetchRequest, ReplicationFetchResponse, ReplicationReportRequest,
-    ReplicationReportResponse, SecurityMode, WelcomeResponse, WorkflowCancelRequest,
-    WorkflowListRequest, WorkflowListResponse, WorkflowResolveRequest, WorkflowResolveResponse,
-    WorkflowStartRequest, WorkflowStartResponse, WorkflowStatusRequest, WorkflowStatusResponse,
-    compression_bit, encoding_bit, feature, opcode, status,
+    ReplicationCursorRequest, ReplicationCursorResponse, ReplicationFetchRequest,
+    ReplicationFetchResponse, ReplicationReportRequest, ReplicationReportResponse, SecurityMode,
+    WelcomeResponse, WorkflowCancelRequest, WorkflowListRequest, WorkflowListResponse,
+    WorkflowResolveRequest, WorkflowResolveResponse, WorkflowStartRequest, WorkflowStartResponse,
+    WorkflowStatusRequest, WorkflowStatusResponse, compression_bit, encoding_bit, feature, opcode,
+    status,
 };
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
@@ -511,6 +512,29 @@ impl Client {
             .await?;
         ReplicationReportResponse::decode(body.as_slice()).map_err(|_| {
             ClientError::UnexpectedResponse("malformed REPLICATE_REPORT response".to_owned())
+        })
+    }
+
+    /// Reads one follower's live applied cursor for a bucket. Promotion
+    /// candidates compare these positions across followers before rotating.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ClientError`] when the exchange fails.
+    pub async fn replication_cursor(
+        &mut self,
+        request: &ReplicationCursorRequest,
+    ) -> Result<ReplicationCursorResponse, ClientError> {
+        self.require_feature(feature::REPLICATION, "replication")?;
+        let body = self
+            .request(
+                opcode::REPLICATE_CURSOR,
+                opcode::REPLICATE_CURSOR,
+                &request.encode_to_vec(),
+            )
+            .await?;
+        ReplicationCursorResponse::decode(body.as_slice()).map_err(|_| {
+            ClientError::UnexpectedResponse("malformed REPLICATE_CURSOR response".to_owned())
         })
     }
 

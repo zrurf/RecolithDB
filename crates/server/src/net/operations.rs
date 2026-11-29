@@ -29,12 +29,12 @@ use recolith_protocol::messages::{
     DocumentPutResponse, DocumentResult, ExplainDocumentPlan, ExplainDrive, ExplainFieldSelection,
     ExplainFilter, ExplainFilterOp, ExplainIndex, ExplainKeyFilter, ExplainOrder, ExplainRequest,
     ExplainResponse, ExplainScanPlan, FragmentVersion, QueryRequest, QueryResponse,
-    ReplicationFetchRequest, ReplicationFetchResponse, ReplicationReportRequest,
-    ReplicationReportResponse, RequestMeta, WorkflowCancelRequest, WorkflowDefinition,
-    WorkflowExecutionMode, WorkflowListRequest, WorkflowListResponse, WorkflowRecord,
-    WorkflowResolveRequest, WorkflowResolveResponse, WorkflowStartRequest, WorkflowStartResponse,
-    WorkflowStatusRequest, WorkflowStatusResponse, WorkflowSummary, describe_collection_request,
-    explain_response, opcode, status, value,
+    ReplicationCursorRequest, ReplicationCursorResponse, ReplicationFetchRequest,
+    ReplicationFetchResponse, ReplicationReportRequest, ReplicationReportResponse, RequestMeta,
+    WorkflowCancelRequest, WorkflowDefinition, WorkflowExecutionMode, WorkflowListRequest,
+    WorkflowListResponse, WorkflowRecord, WorkflowResolveRequest, WorkflowResolveResponse,
+    WorkflowStartRequest, WorkflowStartResponse, WorkflowStatusRequest, WorkflowStatusResponse,
+    WorkflowSummary, describe_collection_request, explain_response, opcode, status, value,
 };
 use recolith_query::error::QueryError;
 use recolith_query::{
@@ -574,6 +574,29 @@ pub(crate) fn replication_report<B: StorageBackend>(
 
     Ok(OperationResponse {
         opcode: opcode::REPLICATE_REPORT,
+        payload: response.encode_to_vec(),
+        diagnostics: diagnostics(request.meta.as_ref()),
+    })
+}
+
+/// Reports one follower's live applied cursor for a bucket. Promotion
+/// candidates use it to compare positions with the other followers before
+/// rotating.
+pub(crate) fn replication_cursor<B: StorageBackend>(
+    store: &DocumentStore<B>,
+    principal: &Principal,
+    request: ReplicationCursorRequest,
+) -> Result<OperationResponse, OperationError> {
+    check_meta(store, request.meta.as_ref())?;
+    require_admin(principal, "*", "*")?;
+    let (commit_ts, sequence) = store.replication_cursor().map_err(map_document)?;
+    let response = ReplicationCursorResponse {
+        commit_ts,
+        sequence: u32::from(sequence),
+    };
+
+    Ok(OperationResponse {
+        opcode: opcode::REPLICATE_CURSOR,
         payload: response.encode_to_vec(),
         diagnostics: diagnostics(request.meta.as_ref()),
     })

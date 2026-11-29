@@ -582,6 +582,19 @@ message ReplicationReportResponse {
   uint32 min_sequence = 3;
 }
 
+// A promotion candidate asks one follower for its live applied cursor on a
+// bucket: the vote round compares live positions instead of the leader's
+// last heartbeat view.
+message ReplicationCursorRequest {
+  RequestMeta meta = 1;
+  uint64 bucket_id = 2;
+}
+
+message ReplicationCursorResponse {
+  uint64 commit_ts = 1;
+  uint32 sequence = 2;
+}
+
 message ClusterBackend {
   uint64 backend_id = 1;
   string name = 2;

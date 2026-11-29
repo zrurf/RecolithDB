@@ -176,6 +176,7 @@ async fn run_backend<B: StorageBackend>(
         Arc::clone(&store),
         config.replication.lease_interval_secs,
         config.replication.auto_promote,
+        server_config.auth_token.clone(),
         Arc::clone(&metrics),
     ));
     let mut replication_seeds = Vec::new();
