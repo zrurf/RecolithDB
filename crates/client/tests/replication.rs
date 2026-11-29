@@ -966,6 +966,11 @@ async fn three_node_fjall_failover_soak() {
     run_fjall_failover_soak(recolith_server::ReplicationMode::Pull).await;
 }
 
+#[tokio::test]
+async fn three_node_fjall_push_failover_soak() {
+    run_fjall_failover_soak(recolith_server::ReplicationMode::Push).await;
+}
+
 /// The three-node fjall failover soak, parameterized by delivery mode:
 /// sustained writes, leader failure, auto-promotion, follower convergence
 /// with pre- and post-failover data intact, and the old leader's restart
@@ -1059,18 +1064,23 @@ async fn run_fjall_failover_soak(mode: recolith_server::ReplicationMode) {
         mode,
         Arc::new(ServerMetrics::new()),
     ));
+    let mut push_leader_a = None;
     if matches!(mode, recolith_server::ReplicationMode::Push) {
         // Push senders run wherever the catalog says the node leads; after
-        // promotion node B's reconcile takes over delivery to node C.
-        for store in [&leader_store, &node_b, &node_c] {
+        // promotion node B's reconcile takes over delivery to node C. The
+        // leader's task handle is kept so its senders can be halted before
+        // the old leader's backend is reopened below.
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        push_leader_a = Some((
             tokio::spawn(run_push_leader(
-                Arc::clone(store),
+                Arc::clone(&leader_store),
                 None,
                 30,
                 Arc::new(ServerMetrics::new()),
-                Arc::new(std::sync::atomic::AtomicBool::new(false)),
-            ));
-        }
+                Arc::clone(&stop),
+            )),
+            stop,
+        ));
     }
 
     // Sustained writes through the leader replicate to both followers.
@@ -1181,7 +1191,13 @@ async fn run_fjall_failover_soak(mode: recolith_server::ReplicationMode) {
     drop(node_c);
     serve_b.abort();
     serve_c.abort();
-    tokio::time::sleep(Duration::from_millis(200)).await;
+    // Halt the old leader's push infrastructure so its senders release the
+    // backend before the reopen.
+    if let Some((handle, stop)) = push_leader_a.as_ref() {
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        handle.abort();
+    }
+    tokio::time::sleep(Duration::from_millis(400)).await;
     drop(leader_store);
     let reopened = recolith_backend_fjall::FjallBackend::open(dir_a.path()).expect("reopen a");
     let restarted = DocumentStore::new(

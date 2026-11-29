@@ -49,6 +49,11 @@ const REPLICATION_BATCH_LIMIT: u32 = 500;
 /// pushes stall. At the default 500 ms keepalive this re-reports every
 /// 5 seconds.
 const REPORT_FALLBACK_TICKS: u32 = 10;
+/// Consecutive stalled fallback cycles (no generation and no cursor
+/// movement) before the push follower re-seeds from a candidate. Three
+/// cycles at the default keepalive is roughly three seconds of total
+/// stagnation.
+const STALL_RESEED_ROUNDS: u32 = 3;
 
 /// Probes the configured seeds for a catalog generation newer than the
 /// local one and adopts the newer snapshot.
@@ -752,6 +757,8 @@ async fn run_push_follower<B: StorageBackend>(
         let _ = client.close().await;
         let mut reported_generation = store.catalog_generation().get();
         let mut ticks_since_report = 0_u32;
+        let mut stall_rounds = 0_u32;
+        let mut last_seen = (store.catalog_generation().get(), 0_u64, 0_u16);
         loop {
             if stop.load(Ordering::Relaxed) {
                 return;
@@ -762,6 +769,7 @@ async fn run_push_follower<B: StorageBackend>(
             if generation != reported_generation {
                 reported_generation = generation;
                 ticks_since_report = 0;
+                stall_rounds = 0;
                 if let LeaderResolution::Remote { address, .. } =
                     store.resolve_leader().unwrap_or(LeaderResolution::Unknown)
                 {
@@ -815,11 +823,61 @@ async fn run_push_follower<B: StorageBackend>(
                     }
                 }
             }
+            // Total stagnation — no generation and no cursor movement
+            // across several fallback cycles — means neither the pushes
+            // nor the reports are making progress (for example a
+            // partitioned stale leader whose pushes race the promoted
+            // leader's delivery). Re-seed from the first reachable
+            // candidate: the seed adopts that candidate's catalog and full
+            // data, so a follower stuck on a stale catalog converges
+            // regardless of the cause.
+            let cursor_now = store.replication_cursor().unwrap_or((0, 0));
+            if (generation, cursor_now.0, cursor_now.1) == last_seen {
+                stall_rounds = stall_rounds.saturating_add(1);
+            } else {
+                stall_rounds = 0;
+                last_seen = (generation, cursor_now.0, cursor_now.1);
+            }
+            if stall_rounds >= STALL_RESEED_ROUNDS {
+                stall_rounds = 0;
+                if let Some((mut client, source)) = connect_first(&candidates, auth_token).await {
+                    if seed_from_source(store, &mut client, &metrics).await {
+                        persisted_source = store.backend_id_for_address(&source).ok().flatten();
+                        reported_generation = store.catalog_generation().get();
+                        if let Ok((commit_ts, sequence)) = store.replication_cursor() {
+                            let report = recolith_protocol::messages::ReplicationReportRequest {
+                                meta: None,
+                                follower_backend_id: store.local_backend_id().get(),
+                                commit_ts,
+                                sequence: u32::from(sequence),
+                            };
+                            let _ = client.replication_report(&report).await;
+                        }
+                    }
+                    let _ = client.close().await;
+                }
+            }
             if matches!(store.resolve_leader(), Ok(LeaderResolution::Local)) {
                 break;
             }
         }
     }
+}
+
+/// Connects to the first reachable candidate.
+async fn connect_first(
+    candidates: &[String],
+    auth_token: &Option<Vec<u8>>,
+) -> Option<(recolith_client::Client, String)> {
+    for candidate in candidates {
+        let mut config = recolith_client::ClientConfig::new(candidate.clone());
+        config.auth_token = auth_token.clone();
+        if let Ok(client) = recolith_client::Client::connect(config).await {
+            return Some((client, candidate.clone()));
+        }
+    }
+
+    None
 }
 
 /// Applies the source's catalog snapshot and full data as replication
