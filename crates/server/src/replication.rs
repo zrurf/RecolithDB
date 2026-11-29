@@ -436,6 +436,7 @@ pub async fn run_push_leader<B: StorageBackend>(
             }
         }
         for (id, address) in wanted.clone() {
+            eprintln!("DIAG reconcile: local={local} spawn={id}");
             senders.entry(id).or_insert_with(|| {
                 tokio::spawn(run_push_sender(
                     Arc::clone(&store),
@@ -502,8 +503,14 @@ async fn run_push_sender<B: StorageBackend>(
         // the followers' monitors can promote.
         let resolution_now = store.resolve_leader();
         if !matches!(resolution_now, Ok(LeaderResolution::Local)) {
+            eprintln!("DIAG sender: f={follower_id} not leader, exiting");
             return;
         }
+        eprintln!(
+            "DIAG sender: f={follower_id} iter sent={:?} stop={}",
+            last_sent,
+            stop.load(std::sync::atomic::Ordering::Relaxed)
+        );
         let Some(&(sent_ts, sent_seq)) = last_sent.as_ref() else {
             let cursors = store.replication_follower_cursors();
             if let Some(&(_, ts, seq)) = cursors
@@ -525,8 +532,13 @@ async fn run_push_sender<B: StorageBackend>(
         let Ok(entries) =
             store.replication_entries(sent_ts, sent_seq, REPLICATION_BATCH_LIMIT as usize)
         else {
+            eprintln!("DIAG sender: f={follower_id} fetch failed");
             continue;
         };
+        eprintln!("DIAG sender: f={follower_id} fetched={}", entries.len());
+        if entries.is_empty() {
+            eprintln!("DIAG sender: f={follower_id} EMPTY fetch sent=({sent_ts},{sent_seq})");
+        }
         if entries.is_empty() {
             last_sent = Some((head_ts, head_seq));
             continue;
@@ -556,6 +568,10 @@ async fn run_push_sender<B: StorageBackend>(
                 let applied = (
                     response.commit_ts,
                     u16::try_from(response.sequence).unwrap_or(u16::MAX),
+                );
+                eprintln!(
+                    "DIAG sender: f={follower_id} ack=({}, {})",
+                    applied.0, applied.1
                 );
                 // The acknowledgment doubles as the cursor report.
                 let _ = store.replication_report(follower_id, applied.0, applied.1);
@@ -595,6 +611,10 @@ async fn report_cursor_to_candidates<B: StorageBackend>(
     let Ok((commit_ts, sequence)) = store.replication_cursor() else {
         return None;
     };
+    eprintln!(
+        "DIAG fallback: reporting cursor=({}, {}) to {:?}",
+        commit_ts, sequence, candidates
+    );
     for candidate in candidates {
         let mut config = recolith_client::ClientConfig::new(candidate.clone());
         config.auth_token = auth_token.clone();
@@ -708,9 +728,13 @@ async fn run_push_follower<B: StorageBackend>(
             (Some(persisted), Some(current)) => persisted != current,
             _ => true,
         };
+        eprintln!("DIAG follower: seed_needed={seed_needed}");
         if seed_needed && seed_from_source(store, &mut client, &metrics).await {
+            eprintln!("DIAG follower: seed ok");
             failures = 0;
         } else if seed_needed {
+            eprintln!("DIAG follower: seed failed");
+            failures = failures.saturating_add(1);
             failures = failures.saturating_add(1);
             let _ = client.close().await;
             continue;
