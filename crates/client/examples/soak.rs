@@ -79,27 +79,70 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let clients = env_u64("SOAK_CLIENTS", 16).max(1);
     let duration = Duration::from_secs(seconds);
 
-    let dir = bench_dir("soak-fjall");
-    let backend = Arc::new(FjallBackend::open(&dir)?);
-    let store = Arc::new(DocumentStore::new(
-        Arc::new(recolith_testkit::game_catalog()),
-        backend,
-    ));
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let address = listener.local_addr()?;
-    let config = ServerConfig::new(address);
-    let metrics = config.metrics();
-    let server = tokio::spawn(serve(listener, config, store));
     let endpoint = address.to_string();
 
     // `SOAK_FOLLOWER=1` replicates the workload to a second node so the
-    // numbers include the replication capture and apply costs.
+    // numbers include the replication capture and apply costs. The follower
+    // mode declares a two-member replica set over the workload bucket; with
+    // `SOAK_WRITE_QUORUM=1` the leader also waits for the follower's cursor
+    // before acknowledging writes.
     let follower_active = env_flag("SOAK_FOLLOWER");
+    let build_catalog = || {
+        let catalog = recolith_testkit::game_catalog();
+        if follower_active {
+            catalog
+                .register_backend(recolith_catalog::BackendDescriptor::new(
+                    recolith_common::BackendId::new(1),
+                    "soak-leader",
+                    endpoint.clone(),
+                ))
+                .expect("backend");
+            catalog
+                .register_backend(recolith_catalog::BackendDescriptor::new(
+                    recolith_common::BackendId::new(2),
+                    "soak-follower",
+                    "127.0.0.1:0",
+                ))
+                .expect("backend");
+            catalog
+                .set_replicas(recolith_catalog::ReplicaSet::new(
+                    recolith_common::BucketId::new(1),
+                    "soak",
+                    vec![
+                        recolith_catalog::ReplicaMember::new(
+                            recolith_common::BackendId::new(1),
+                            recolith_catalog::ReplicaRole::Leader,
+                        ),
+                        recolith_catalog::ReplicaMember::new(
+                            recolith_common::BackendId::new(2),
+                            recolith_catalog::ReplicaRole::Follower,
+                        ),
+                    ],
+                ))
+                .expect("replica set");
+        }
+        catalog
+    };
+
+    let dir = bench_dir("soak-fjall");
+    let backend = Arc::new(FjallBackend::open(&dir)?);
+    let store = Arc::new(
+        DocumentStore::new(Arc::new(build_catalog()), backend)
+            .with_local_backend_id(recolith_common::BackendId::new(1))
+            .with_write_quorum(env_flag("SOAK_WRITE_QUORUM"))
+            .with_write_quorum_timeout(Duration::from_millis(env_u64("SOAK_WQ_TIMEOUT_MS", 2_000))),
+    );
+    let config = ServerConfig::new(address);
+    let metrics = config.metrics();
+    let server = tokio::spawn(serve(listener, config, store));
+
     if follower_active {
         let follower_dir = bench_dir("soak-fjall-follower");
         let follower_backend = Arc::new(FjallBackend::open(&follower_dir)?);
         let follower_store = Arc::new(
-            DocumentStore::new(Arc::new(recolith_testkit::game_catalog()), follower_backend)
+            DocumentStore::new(Arc::new(build_catalog()), follower_backend)
                 .with_local_backend_id(recolith_common::BackendId::new(2)),
         );
         let follower_listener = TcpListener::bind("127.0.0.1:0").await?;

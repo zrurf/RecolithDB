@@ -40,6 +40,9 @@ pub fn replication_backoff_ms(base_ms: u64, failures: u32) -> u64 {
 /// 500 ms poll this probes every 5 seconds.
 const PROBE_EVERY_TICKS: u32 = 10;
 
+/// Entries fetched per incremental or seed request.
+const REPLICATION_BATCH_LIMIT: u32 = 500;
+
 /// Probes the configured seeds for a catalog generation newer than the
 /// local one and adopts the newer snapshot.
 ///
@@ -63,7 +66,7 @@ async fn probe_rotation<B: StorageBackend>(
             meta: None,
             since_commit_ts: 0,
             since_sequence: 0,
-            limit: 500,
+            limit: REPLICATION_BATCH_LIMIT,
             seed: true,
             seed_after: Vec::new(),
         };
@@ -121,12 +124,20 @@ pub async fn run_replication_follower<B: StorageBackend>(
     let mut failures = 0_u32;
     let mut seed_needed = false;
     let mut ticks_until_probe = 0_u32;
+    let mut drain = false;
     loop {
-        tokio::time::sleep(Duration::from_millis(replication_backoff_ms(
-            poll_interval_ms,
-            failures,
-        )))
-        .await;
+        // A full batch means the source has more entries than one fetch
+        // carries: skip the inter-poll sleep and drain continuously, or a
+        // write quorum waiting on the follower's cursor would be bounded by
+        // one batch per poll interval.
+        if !drain {
+            tokio::time::sleep(Duration::from_millis(replication_backoff_ms(
+                poll_interval_ms,
+                failures,
+            )))
+            .await;
+        }
+        drain = false;
         let resolution = match store.resolve_leader() {
             Ok(resolution) => resolution,
             Err(error) => {
@@ -246,7 +257,7 @@ pub async fn run_replication_follower<B: StorageBackend>(
             meta: None,
             since_commit_ts,
             since_sequence: u32::from(since_sequence_u16),
-            limit: 500,
+            limit: REPLICATION_BATCH_LIMIT,
             seed: false,
             seed_after: Vec::new(),
         };
@@ -259,6 +270,11 @@ pub async fn run_replication_follower<B: StorageBackend>(
                 // position the source may have used.
                 if let Err(error) = store.observe_replication_head(response.latest_commit_ts) {
                     tracing::warn!(%error, "replication clock observe failed");
+                }
+                if response.entries.len() as u32 >= REPLICATION_BATCH_LIMIT {
+                    // The source holds more entries than one fetch carried;
+                    // pull again immediately.
+                    drain = true;
                 }
                 if !response.entries.is_empty() {
                     match store.replicate_apply(&response.entries) {
@@ -379,7 +395,7 @@ async fn seed_from_source<B: StorageBackend>(
             meta: None,
             since_commit_ts: 0,
             since_sequence: 0,
-            limit: 500,
+            limit: REPLICATION_BATCH_LIMIT,
             seed: true,
             seed_after: seed_after.clone(),
         };
