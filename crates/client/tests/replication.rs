@@ -1775,3 +1775,139 @@ async fn partitioned_leader_self_heals_through_the_rotation_probe() {
     serve_c.abort();
     heartbeat.abort();
 }
+
+#[tokio::test]
+async fn write_quorum_awaits_follower_acknowledgment() {
+    let listener_a = TcpListener::bind("127.0.0.1:0").await.expect("bind a");
+    let listener_b = TcpListener::bind("127.0.0.1:0").await.expect("bind b");
+    let address_a = listener_a.local_addr().expect("address a").to_string();
+    let address_b = listener_b.local_addr().expect("address b").to_string();
+
+    let leader = Arc::new(
+        DocumentStore::new(
+            Arc::new(triple_catalog(&address_a, &address_b, &address_b)),
+            Arc::new(MemoryBackend::new()),
+        )
+        .with_local_backend_id(BackendId::new(1))
+        .with_write_quorum(true)
+        .with_write_quorum_timeout(Duration::from_secs(5)),
+    );
+    let node_b = Arc::new(
+        DocumentStore::new(
+            Arc::new(triple_catalog(&address_a, &address_b, &address_b)),
+            Arc::new(MemoryBackend::new()),
+        )
+        .with_local_backend_id(BackendId::new(2)),
+    );
+    tokio::spawn(serve(
+        listener_a,
+        ServerConfig::new(address_a.parse().expect("addr a")),
+        Arc::clone(&leader),
+    ));
+    tokio::spawn(serve(
+        listener_b,
+        ServerConfig::new(address_b.parse().expect("addr b")),
+        Arc::clone(&node_b),
+    ));
+    tokio::spawn(run_replication_follower(
+        Arc::clone(&node_b),
+        vec![address_a.clone()],
+        None,
+        20,
+        Arc::new(ServerMetrics::new()),
+    ));
+
+    // The write returns only after the follower's cursor covers it, which
+    // means the record is already visible on the follower.
+    let mut client = Client::connect(ClientConfig::new(address_a.clone()))
+        .await
+        .expect("leader client");
+    client
+        .document_put(&profile_put(1))
+        .await
+        .expect("quorum write");
+    wait_for_document(&node_b, 1).await;
+
+    client.close().await.expect("close");
+}
+
+#[tokio::test]
+async fn write_quorum_times_out_without_a_majority() {
+    let listener_a = TcpListener::bind("127.0.0.1:0").await.expect("bind a");
+    let listener_b = TcpListener::bind("127.0.0.1:0").await.expect("bind b");
+    let address_a = listener_a.local_addr().expect("address a").to_string();
+    let address_b = listener_b.local_addr().expect("address b").to_string();
+
+    let leader = Arc::new(
+        DocumentStore::new(
+            Arc::new(triple_catalog(&address_a, &address_b, &address_b)),
+            Arc::new(MemoryBackend::new()),
+        )
+        .with_local_backend_id(BackendId::new(1))
+        .with_write_quorum(true)
+        .with_write_quorum_timeout(Duration::from_millis(300)),
+    );
+    let node_b = Arc::new(
+        DocumentStore::new(
+            Arc::new(triple_catalog(&address_a, &address_b, &address_b)),
+            Arc::new(MemoryBackend::new()),
+        )
+        .with_local_backend_id(BackendId::new(2)),
+    );
+    tokio::spawn(serve(
+        listener_a,
+        ServerConfig::new(address_a.parse().expect("addr a")),
+        Arc::clone(&leader),
+    ));
+    tokio::spawn(serve(
+        listener_b,
+        ServerConfig::new(address_b.parse().expect("addr b")),
+        Arc::clone(&node_b),
+    ));
+    // The follower worker never runs, so no cursor report can acknowledge
+    // the write.
+    let worker = tokio::spawn(run_replication_follower(
+        Arc::clone(&node_b),
+        vec![address_a.clone()],
+        None,
+        20,
+        Arc::new(ServerMetrics::new()),
+    ));
+    worker.abort();
+
+    let mut client = Client::connect(ClientConfig::new(address_a.clone()))
+        .await
+        .expect("leader client");
+    let outcome = client.document_put(&profile_put(1)).await;
+    match outcome {
+        Err(recolith_client::ClientError::Server {
+            status, message, ..
+        }) => {
+            assert_eq!(
+                status,
+                recolith_protocol::messages::status::QUORUM_TIMEOUT,
+                "unexpected error: {message}"
+            );
+        }
+        other => panic!("expected a quorum timeout, got {other:?}"),
+    }
+
+    // The local write committed before the wait, so the record exists on
+    // the leader and a retry with the same idempotency key would converge.
+    let record = leader
+        .bucket_get(
+            BucketId::new(1),
+            PartitionId::new(0),
+            FragmentId::new(1),
+            &document_key(1),
+            b"",
+        )
+        .expect("leader read")
+        .expect("local write committed");
+    assert_eq!(
+        record.data().get(FieldId::new(1)),
+        Some(&recolith_storage::Value::String("alex".to_owned()))
+    );
+
+    client.close().await.expect("close");
+}

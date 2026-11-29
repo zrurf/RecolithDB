@@ -2252,6 +2252,9 @@ fn map_document(error: DocumentError) -> OperationError {
         DocumentError::ReadStale { .. } => {
             OperationError::new(status::READ_STALE, error.to_string())
         }
+        DocumentError::WriteQuorumTimeout { .. } => {
+            OperationError::new(status::QUORUM_TIMEOUT, error.to_string())
+        }
         DocumentError::MigrationRequired | DocumentError::Migration(_) => {
             OperationError::new(status::FAILED_PRECONDITION, error.to_string())
         }

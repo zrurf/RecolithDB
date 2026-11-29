@@ -118,6 +118,8 @@ pub mod status {
     pub const LEASE_LOST: u16 = 21;
     /// A follower's data is older than the configured staleness bound.
     pub const READ_STALE: u16 = 22;
+    /// A write timed out waiting for the replica-set majority.
+    pub const QUORUM_TIMEOUT: u16 = 23;
 }
 
 /// Capability feature bits used by the handshake.

@@ -258,6 +258,19 @@ pub struct ReplicationSettings {
     /// acknowledges its lease again.
     #[serde(default)]
     pub require_lease_quorum: bool,
+    /// Waits for a majority of each replica set to apply a user write before
+    /// the leader acknowledges it, so acknowledged writes survive a
+    /// promotion that respects leader completeness. Off by default: the
+    /// leader acknowledges after the local commit. Enabled, a write waits
+    /// roughly one follower poll interval and fails with `QUORUM_TIMEOUT`
+    /// when the majority does not acknowledge in time; clients retry with
+    /// the same idempotency key.
+    #[serde(default)]
+    pub require_write_quorum: bool,
+    /// How long the leader waits for the write majority before failing the
+    /// write.
+    #[serde(default = "default_write_quorum_timeout_ms")]
+    pub write_quorum_timeout_ms: u64,
     /// Maximum age in milliseconds of a follower's data for reads to
     /// succeed. The worker confirms freshness on every fetch that reaches
     /// the source head; past the bound, reads return `READ_STALE`. Zero
@@ -279,6 +292,10 @@ fn default_max_log_entries() -> u64 {
     1_000_000
 }
 
+fn default_write_quorum_timeout_ms() -> u64 {
+    2_000
+}
+
 impl Default for ReplicationSettings {
     fn default() -> Self {
         Self {
@@ -290,6 +307,8 @@ impl Default for ReplicationSettings {
             lease_ttl_secs: default_lease_ttl_secs(),
             auto_promote: false,
             require_lease_quorum: false,
+            require_write_quorum: false,
+            write_quorum_timeout_ms: default_write_quorum_timeout_ms(),
             max_read_staleness_ms: 0,
         }
     }

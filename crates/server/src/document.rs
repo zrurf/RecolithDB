@@ -372,6 +372,15 @@ pub enum DocumentError {
         /// The configured maximum.
         bound_ms: u64,
     },
+    /// A write timed out waiting for the replica-set majority.
+    WriteQuorumTimeout {
+        /// Bucket whose majority did not acknowledge.
+        bucket: BucketId,
+        /// Members that acknowledged before the deadline.
+        acked: usize,
+        /// Members required.
+        quorum: usize,
+    },
 }
 
 impl fmt::Display for DocumentError {
@@ -444,6 +453,15 @@ impl fmt::Display for DocumentError {
                 formatter,
                 "follower read staleness {staleness_ms} ms exceeds the \
                  configured bound {bound_ms} ms"
+            ),
+            Self::WriteQuorumTimeout {
+                bucket,
+                acked,
+                quorum,
+            } => write!(
+                formatter,
+                "write quorum timeout on bucket {bucket}: {acked}/{quorum} \
+                 acknowledged in time"
             ),
         }
     }
@@ -536,6 +554,8 @@ pub struct DocumentStore<B: StorageBackend> {
     read_staleness: Duration,
     follower_active: AtomicBool,
     read_fresh_at_millis: AtomicU64,
+    write_quorum: bool,
+    write_quorum_timeout: Duration,
 }
 
 impl<B: StorageBackend> DocumentStore<B> {
@@ -571,6 +591,8 @@ impl<B: StorageBackend> DocumentStore<B> {
             read_staleness: Duration::ZERO,
             follower_active: AtomicBool::new(false),
             read_fresh_at_millis: AtomicU64::new(0),
+            write_quorum: false,
+            write_quorum_timeout: Duration::from_millis(2_000),
         }
     }
 
@@ -611,6 +633,22 @@ impl<B: StorageBackend> DocumentStore<B> {
     #[must_use]
     pub const fn with_read_staleness(mut self, bound: Duration) -> Self {
         self.read_staleness = bound;
+        self
+    }
+
+    /// Waits for a majority of the replica set to apply user writes before
+    /// acknowledging them. See [`DocumentStore::await_write_quorum`].
+    #[must_use]
+    pub const fn with_write_quorum(mut self, required: bool) -> Self {
+        self.write_quorum = required;
+        self
+    }
+
+    /// Bounds how long the write quorum wait may take before the write
+    /// fails with [`DocumentError::WriteQuorumTimeout`].
+    #[must_use]
+    pub const fn with_write_quorum_timeout(mut self, timeout: Duration) -> Self {
+        self.write_quorum_timeout = timeout;
         self
     }
 
@@ -835,6 +873,61 @@ impl<B: StorageBackend> DocumentStore<B> {
         }
 
         Ok(())
+    }
+
+    /// Waits until a majority of `bucket_id`'s replica set has applied
+    /// `commit_ts`.
+    ///
+    /// Followers acknowledge through their reported cursors, so the wait
+    /// resolves on the follower's next poll after the entries reach it.
+    /// Times out with [`DocumentError::WriteQuorumTimeout`] when the
+    /// majority does not acknowledge in the configured window; the local
+    /// write already committed, so the client can retry with the same
+    /// idempotency key. No-op when write quorum is disabled, the bucket is
+    /// not replica-led, or this backend is not the leader.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DocumentError`] for catalog, lock, or timeout failures.
+    fn await_write_quorum(&self, bucket_id: BucketId, commit_ts: u64) -> Result<(), DocumentError> {
+        if !self.write_quorum {
+            return Ok(());
+        }
+        let snapshot = self.catalog_snapshot()?;
+        let Some(replica_set) = snapshot.replica_sets.get(&bucket_id) else {
+            return Ok(());
+        };
+        if replica_set.leader() != self.local_backend_id {
+            return Ok(());
+        }
+        let quorum = replica_set.members().len() / 2 + 1;
+        let deadline = std::time::Instant::now() + self.write_quorum_timeout;
+        loop {
+            let cursors = self.replication_follower_cursors();
+            let acked = 1_usize
+                + replica_set
+                    .members()
+                    .iter()
+                    .filter(|member| {
+                        let id = member.backend_id().get();
+                        id != self.local_backend_id.get()
+                            && cursors.iter().any(|(backend, cursor_ts, _)| {
+                                backend == &id && cursor_ts >= &commit_ts
+                            })
+                    })
+                    .count();
+            if acked >= quorum {
+                return Ok(());
+            }
+            if std::time::Instant::now() >= deadline {
+                return Err(DocumentError::WriteQuorumTimeout {
+                    bucket: bucket_id,
+                    acked,
+                    quorum,
+                });
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
     }
 
     /// Resolves the replica leader address for one bucket.
@@ -1364,6 +1457,13 @@ impl<B: StorageBackend> DocumentStore<B> {
         }
         path.commit()?;
 
+        let mut waited = BTreeSet::new();
+        for target in &targets {
+            if waited.insert(target.bucket_id) {
+                self.await_write_quorum(target.bucket_id, commit_ts.get())?;
+            }
+        }
+
         Ok(commit_ts)
     }
 
@@ -1488,6 +1588,7 @@ impl<B: StorageBackend> DocumentStore<B> {
         let commit_ts = self.clock.reserve(self.backend.as_ref())?;
         let mut deleted = false;
         let mut replication_sequence: u16 = 0;
+        let mut quorum_buckets: Vec<BucketId> = Vec::new();
         for fragment in collection.fragments() {
             let bucket = snapshot
                 .buckets
@@ -1567,6 +1668,9 @@ impl<B: StorageBackend> DocumentStore<B> {
                     }
                 }
                 deleted = true;
+                if !quorum_buckets.contains(&bucket.id()) {
+                    quorum_buckets.push(bucket.id());
+                }
             }
         }
         let ttl_removed = clear_ttl(&mut path, collection_id, partition, document_key)?.is_some();
@@ -1575,6 +1679,13 @@ impl<B: StorageBackend> DocumentStore<B> {
             path.commit()?;
         } else {
             path.rollback();
+        }
+        // Internal reaper deletions skip the placement check and therefore
+        // also skip the quorum wait: they repair local state only.
+        if removed && placement_check {
+            for bucket_id in &quorum_buckets {
+                self.await_write_quorum(*bucket_id, commit_ts.get())?;
+            }
         }
 
         Ok(removed)
@@ -1810,6 +1921,7 @@ impl<B: StorageBackend> DocumentStore<B> {
             path.put_raw(idempotency_key, payload);
         }
         path.commit()?;
+        self.await_write_quorum(bucket.id(), commit_ts.get())?;
 
         Ok(CounterChange {
             before: current,
@@ -2351,6 +2463,7 @@ impl<B: StorageBackend> DocumentStore<B> {
             0,
         )?;
         path.commit()?;
+        self.await_write_quorum(bucket.id(), commit_ts.get())?;
 
         Ok(commit_ts)
     }
@@ -2426,6 +2539,7 @@ impl<B: StorageBackend> DocumentStore<B> {
         );
         path.delete_fragment(&key, &updates)?;
         path.commit()?;
+        self.await_write_quorum(bucket.id(), commit_ts.get())?;
 
         Ok(true)
     }
