@@ -5,7 +5,7 @@ use std::fmt;
 use std::ops::Bound;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use prost::Message as _;
@@ -544,6 +544,7 @@ pub struct DocumentStore<B: StorageBackend> {
     workflow_default_async: bool,
     local_backend_id: BackendId,
     replication_cursors: Mutex<BTreeMap<u64, (u64, u16)>>,
+    quorum_signal: Condvar,
     compacted_through: Mutex<Option<(u64, u16)>>,
     log_count: AtomicU64,
     max_log_entries: u64,
@@ -582,6 +583,7 @@ impl<B: StorageBackend> DocumentStore<B> {
             workflow_default_async: false,
             local_backend_id: BackendId::new(0),
             replication_cursors: Mutex::new(loaded_cursors.clone()),
+            quorum_signal: Condvar::new(),
             compacted_through: Mutex::new(compacted_through),
             log_count: AtomicU64::new(0),
             max_log_entries: 0,
@@ -900,12 +902,13 @@ impl<B: StorageBackend> DocumentStore<B> {
     /// `commit_ts`.
     ///
     /// Followers acknowledge through their reported cursors, so the wait
-    /// resolves on the follower's next poll after the entries reach it.
-    /// Times out with [`DocumentError::WriteQuorumTimeout`] when the
-    /// majority does not acknowledge in the configured window; the local
-    /// write already committed, so the client can retry with the same
-    /// idempotency key. No-op when write quorum is disabled, the bucket is
-    /// not replica-led, or this backend is not the leader.
+    /// resolves the moment a cursor report covers the write — the cursor
+    /// map's condition variable wakes the waiter instead of a polling
+    /// interval. Times out with [`DocumentError::WriteQuorumTimeout`] when
+    /// the majority does not acknowledge in the configured window; the
+    /// local write already committed, so the client can retry with the
+    /// same idempotency key. No-op when write quorum is disabled, the
+    /// bucket is not replica-led, or this backend is not the leader.
     ///
     /// # Errors
     ///
@@ -923,8 +926,8 @@ impl<B: StorageBackend> DocumentStore<B> {
         }
         let quorum = replica_set.members().len() / 2 + 1;
         let deadline = std::time::Instant::now() + self.write_quorum_timeout;
+        let mut cursors = self.replication_cursors.lock().map_err(|_| lock_error())?;
         loop {
-            let cursors = self.replication_follower_cursors();
             let acked = 1_usize
                 + replica_set
                     .members()
@@ -932,9 +935,9 @@ impl<B: StorageBackend> DocumentStore<B> {
                     .filter(|member| {
                         let id = member.backend_id().get();
                         id != self.local_backend_id.get()
-                            && cursors.iter().any(|(backend, cursor_ts, _)| {
-                                backend == &id && cursor_ts >= &commit_ts
-                            })
+                            && cursors
+                                .get(&id)
+                                .is_some_and(|(cursor_ts, _)| *cursor_ts >= commit_ts)
                     })
                     .count();
             if acked >= quorum {
@@ -947,7 +950,12 @@ impl<B: StorageBackend> DocumentStore<B> {
                     quorum,
                 });
             }
-            std::thread::sleep(Duration::from_millis(2));
+            let (guard, timeout) = self
+                .quorum_signal
+                .wait_timeout(cursors, Duration::from_millis(2))
+                .map_err(|_| lock_error())?;
+            cursors = guard;
+            let _ = timeout;
         }
     }
 
@@ -2899,6 +2907,9 @@ impl<B: StorageBackend> DocumentStore<B> {
         {
             let mut cursors = self.replication_cursors.lock().map_err(|_| lock_error())?;
             cursors.insert(follower_backend_id, (commit_ts, sequence));
+            // Write quorum waiters poll-free on this signal: the report may
+            // cover their pending writes.
+            self.quorum_signal.notify_all();
         }
         if self.gate_elapsed(&self.report_persist_at_ms, REPORT_GATE_MS) {
             persist_replication_follower_cursor(
