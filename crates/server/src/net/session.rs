@@ -18,9 +18,10 @@ use recolith_protocol::messages::{
     CatalogDropRequest, ClusterRequest, DescribeCollectionRequest, DocumentDeleteRequest,
     DocumentGetRequest, DocumentPutRequest, ErrorResponse, ExplainRequest, GoAway, HelloRequest,
     PingRequest, PingResponse, QueryChunk, QueryRequest, QueryStreamRequest,
-    ReplicationCursorRequest, ReplicationFetchRequest, ReplicationReportRequest, SecurityMode,
-    WelcomeResponse, WorkflowCancelRequest, WorkflowListRequest, WorkflowResolveRequest,
-    WorkflowStartRequest, WorkflowStatusRequest, compression_bit, feature, opcode, status,
+    ReplicationCursorRequest, ReplicationFetchRequest, ReplicationPushRequest,
+    ReplicationReportRequest, SecurityMode, WelcomeResponse, WorkflowCancelRequest,
+    WorkflowListRequest, WorkflowResolveRequest, WorkflowStartRequest, WorkflowStatusRequest,
+    compression_bit, feature, opcode, status,
 };
 use recolith_security::{Principal, unix_seconds};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -331,6 +332,7 @@ pub(crate) async fn run<B: StorageBackend, S: AsyncRead + AsyncWrite + Unpin + S
             | opcode::REPLICATE_FETCH
             | opcode::REPLICATE_REPORT
             | opcode::REPLICATE_CURSOR
+            | opcode::REPLICATE_PUSH
             | opcode::CATALOG_APPLY
             | opcode::CATALOG_DROP
             | opcode::CATALOG_ALTER => {
@@ -659,6 +661,11 @@ async fn execute<B: StorageBackend>(
             let request = ReplicationCursorRequest::decode(body.as_slice())
                 .map_err(|_| OperationError::invalid("malformed REPLICATE_CURSOR payload"))?;
             operations::replication_cursor(&store, &principal, request)
+        }
+        opcode::REPLICATE_PUSH => {
+            let request = ReplicationPushRequest::decode(body.as_slice())
+                .map_err(|_| OperationError::invalid("malformed REPLICATE_PUSH payload"))?;
+            operations::replication_push(&store, &principal, request)
         }
         opcode::DESCRIBE_COLLECTION => {
             let request = DescribeCollectionRequest::decode(body.as_slice())

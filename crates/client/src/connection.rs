@@ -18,11 +18,11 @@ use recolith_protocol::messages::{
     DocumentPutResponse, ErrorResponse, ExplainRequest, ExplainResponse, GoAway, HelloRequest,
     PingRequest, PingResponse, QueryChunk, QueryRequest, QueryResponse, QueryStreamRequest,
     ReplicationCursorRequest, ReplicationCursorResponse, ReplicationFetchRequest,
-    ReplicationFetchResponse, ReplicationReportRequest, ReplicationReportResponse, SecurityMode,
-    WelcomeResponse, WorkflowCancelRequest, WorkflowListRequest, WorkflowListResponse,
-    WorkflowResolveRequest, WorkflowResolveResponse, WorkflowStartRequest, WorkflowStartResponse,
-    WorkflowStatusRequest, WorkflowStatusResponse, compression_bit, encoding_bit, feature, opcode,
-    status,
+    ReplicationFetchResponse, ReplicationPushRequest, ReplicationPushResponse,
+    ReplicationReportRequest, ReplicationReportResponse, SecurityMode, WelcomeResponse,
+    WorkflowCancelRequest, WorkflowListRequest, WorkflowListResponse, WorkflowResolveRequest,
+    WorkflowResolveResponse, WorkflowStartRequest, WorkflowStartResponse, WorkflowStatusRequest,
+    WorkflowStatusResponse, compression_bit, encoding_bit, feature, opcode, status,
 };
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
@@ -535,6 +535,29 @@ impl Client {
             .await?;
         ReplicationCursorResponse::decode(body.as_slice()).map_err(|_| {
             ClientError::UnexpectedResponse("malformed REPLICATE_CURSOR response".to_owned())
+        })
+    }
+
+    /// Pushes one committed log batch to a follower; the response carries
+    /// the follower's applied cursor, which doubles as its cursor report.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ClientError`] when the exchange fails.
+    pub async fn replication_push(
+        &mut self,
+        request: &ReplicationPushRequest,
+    ) -> Result<ReplicationPushResponse, ClientError> {
+        self.require_feature(feature::REPLICATION, "replication")?;
+        let body = self
+            .request(
+                opcode::REPLICATE_PUSH,
+                opcode::REPLICATE_PUSH,
+                &request.encode_to_vec(),
+            )
+            .await?;
+        ReplicationPushResponse::decode(body.as_slice()).map_err(|_| {
+            ClientError::UnexpectedResponse("malformed REPLICATE_PUSH response".to_owned())
         })
     }
 

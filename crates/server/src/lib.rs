@@ -20,7 +20,7 @@ pub use backup::{BackupError, BackupStats, backup, backup_snapshot, restore, ver
 pub use bootstrap::{BootstrapError, load_bootstrap, parse_bootstrap};
 pub use config::{
     AuthSettings, BackupSettings, CatalogSettings, Config, ConfigError, ObservabilitySettings,
-    PlacementSettings, ServerSettings, StorageSettings, TlsSettings, TtlSettings,
+    PlacementSettings, ReplicationMode, ServerSettings, StorageSettings, TlsSettings, TtlSettings,
     WorkflowExecution, WorkflowSettings,
 };
 pub use document::{
@@ -40,5 +40,5 @@ pub use offline_migration::{
     OfflineMigrationError, migration_in_progress,
 };
 pub use reaper::{run_auto_backups, run_ttl_reaper};
-pub use replication::{replication_backoff_ms, run_replication_follower};
+pub use replication::{replication_backoff_ms, run_push_leader, run_replication_follower};
 pub use workflow::{MAX_WORKFLOW_ID_LEN, MAX_WORKFLOW_STEPS, WorkflowError};

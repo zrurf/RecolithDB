@@ -556,6 +556,7 @@ pub struct DocumentStore<B: StorageBackend> {
     read_fresh_at_millis: AtomicU64,
     write_quorum: bool,
     write_quorum_timeout: Duration,
+    push_notify: Arc<tokio::sync::Notify>,
 }
 
 impl<B: StorageBackend> DocumentStore<B> {
@@ -593,6 +594,26 @@ impl<B: StorageBackend> DocumentStore<B> {
             read_fresh_at_millis: AtomicU64::new(0),
             write_quorum: false,
             write_quorum_timeout: Duration::from_millis(2_000),
+            push_notify: Arc::new(tokio::sync::Notify::new()),
+        }
+    }
+
+    /// Wakes one waiter waiting for newly captured replication entries.
+    ///
+    /// The push sender calls `notified()` between batches; every capture
+    /// fires this so a committed write reaches push followers within one
+    /// round trip instead of one poll interval.
+    pub(crate) fn notify_push_waiters(&self) {
+        self.push_notify.notify_one();
+    }
+
+    /// Waits for newly captured replication entries or the keepalive
+    /// interval, whichever comes first.
+    pub(crate) async fn wait_for_push(&self, keepalive: Duration) {
+        let notify = Arc::clone(&self.push_notify);
+        tokio::select! {
+            () = notify.notified() => {}
+            () = tokio::time::sleep(keepalive) => {}
         }
     }
 
@@ -1456,6 +1477,7 @@ impl<B: StorageBackend> DocumentStore<B> {
             );
         }
         path.commit()?;
+        self.notify_push_waiters();
 
         let mut waited = BTreeSet::new();
         for target in &targets {
@@ -1677,6 +1699,7 @@ impl<B: StorageBackend> DocumentStore<B> {
         let removed = deleted || ttl_removed;
         if removed {
             path.commit()?;
+            self.notify_push_waiters();
         } else {
             path.rollback();
         }
@@ -1921,6 +1944,7 @@ impl<B: StorageBackend> DocumentStore<B> {
             path.put_raw(idempotency_key, payload);
         }
         path.commit()?;
+        self.notify_push_waiters();
         self.await_write_quorum(bucket.id(), commit_ts.get())?;
 
         Ok(CounterChange {
@@ -2463,6 +2487,7 @@ impl<B: StorageBackend> DocumentStore<B> {
             0,
         )?;
         path.commit()?;
+        self.notify_push_waiters();
         self.await_write_quorum(bucket.id(), commit_ts.get())?;
 
         Ok(commit_ts)
@@ -2539,6 +2564,7 @@ impl<B: StorageBackend> DocumentStore<B> {
         );
         path.delete_fragment(&key, &updates)?;
         path.commit()?;
+        self.notify_push_waiters();
         self.await_write_quorum(bucket.id(), commit_ts.get())?;
 
         Ok(true)
@@ -4091,6 +4117,7 @@ pub(crate) fn capture_replication_lease(
         entry.encode_to_vec(),
     );
     transaction.commit()?;
+    store.notify_push_waiters();
 
     Ok(commit_ts)
 }
@@ -4166,6 +4193,7 @@ fn capture_replication_catalog(
         entry.encode_to_vec(),
     );
     transaction.commit()?;
+    store.notify_push_waiters();
 
     Ok(())
 }

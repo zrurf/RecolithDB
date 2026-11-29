@@ -248,6 +248,7 @@ async fn routes_operations_to_the_serving_backend() {
         vec![address_a.clone()],
         None,
         50,
+        Default::default(),
         Arc::new(recolith_server::ServerMetrics::new()),
     ));
 
@@ -474,6 +475,7 @@ async fn stale_follower_reads_fall_back_to_the_leader() {
         vec![address_a.clone()],
         None,
         20,
+        Default::default(),
         Arc::new(recolith_server::ServerMetrics::new()),
     ));
 

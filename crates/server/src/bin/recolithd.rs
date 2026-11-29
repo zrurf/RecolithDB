@@ -8,10 +8,10 @@ use recolith_backend::StorageBackend;
 use recolith_catalog::{Catalog, CatalogError, load_catalog, save_catalog};
 use recolith_common::BackendId;
 use recolith_server::{
-    BootstrapError, Config, ConfigError, DocumentStore, MetricsSnapshot, ServerConfig,
-    ServerMetrics, StorageSettings, WorkflowExecution, load_bootstrap, migration_in_progress,
-    run_auto_backups, run_lease_heartbeat, run_lease_monitor, run_replication_follower,
-    run_ttl_reaper, serve_with_shutdown,
+    BootstrapError, Config, ConfigError, DocumentStore, MetricsSnapshot, ReplicationMode,
+    ServerConfig, ServerMetrics, StorageSettings, WorkflowExecution, load_bootstrap,
+    migration_in_progress, run_auto_backups, run_lease_heartbeat, run_lease_monitor,
+    run_push_leader, run_replication_follower, run_ttl_reaper, serve_with_shutdown,
 };
 use thiserror::Error;
 use tokio::net::TcpListener;
@@ -195,6 +195,7 @@ async fn run_backend<B: StorageBackend>(
             replication_seeds.clone(),
             server_config.auth_token.clone(),
             config.replication.poll_interval_ms,
+            config.replication.mode,
             Arc::clone(&metrics),
         )));
         tracing::info!(
@@ -203,6 +204,16 @@ async fn run_backend<B: StorageBackend>(
             "replication follower running"
         );
     }
+    let push_leader = if config.replication.mode == ReplicationMode::Push {
+        Some(tokio::spawn(run_push_leader(
+            Arc::clone(&store),
+            server_config.auth_token.clone(),
+            config.replication.poll_interval_ms,
+            Arc::clone(&metrics),
+        )))
+    } else {
+        None
+    };
     let mut auto_backup_scheduler = None;
     if let Some(directory) = &config.backup.directory {
         let auto_backups = tokio::spawn(run_auto_backups(
@@ -233,6 +244,9 @@ async fn run_backend<B: StorageBackend>(
     }
     if let Some(follower) = replication_follower {
         follower.abort();
+    }
+    if let Some(push_leader) = push_leader {
+        push_leader.abort();
     }
     lease_heartbeat.abort();
     lease_monitor.abort();

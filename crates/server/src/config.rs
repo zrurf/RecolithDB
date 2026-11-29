@@ -221,6 +221,19 @@ pub struct PlacementSettings {
     pub local_backend_id: u64,
 }
 
+/// How followers receive committed entries.
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum ReplicationMode {
+    /// Followers pull entries on their poll interval (default).
+    #[default]
+    Pull,
+    /// The leader pushes entries to each follower as they commit; the
+    /// follower's applied cursor returns in the push acknowledgment, which
+    /// resolves write quorum within one round trip.
+    Push,
+}
+
 /// Replication follower settings.
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -229,6 +242,12 @@ pub struct ReplicationSettings {
     /// the process is not a replication follower.
     #[serde(default)]
     pub leader: Option<String>,
+    /// Delivery model for committed entries. `pull` (default) lets
+    /// followers poll; `push` has the leader send each batch to every
+    /// follower as it commits, which drops write-quorum acknowledgment
+    /// latency to one round trip.
+    #[serde(default)]
+    pub mode: ReplicationMode,
     /// Additional seed endpoints tried when the resolved leader address is
     /// unreachable, e.g. peer addresses so a follower can converge on a
     /// promoted leader after failover.
@@ -300,6 +319,7 @@ impl Default for ReplicationSettings {
     fn default() -> Self {
         Self {
             leader: None,
+            mode: ReplicationMode::default(),
             seeds: Vec::new(),
             poll_interval_ms: default_replication_poll_ms(),
             max_log_entries: default_max_log_entries(),

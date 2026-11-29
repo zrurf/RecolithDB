@@ -9,6 +9,7 @@
 //! the source's catalog snapshot and full data, so the follower converges on
 //! metadata and data together.
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -17,6 +18,7 @@ use recolith_backend::StorageBackend;
 use recolith_client::ClientError;
 use recolith_protocol::messages::ReplicationFetchRequest;
 
+use crate::config::ReplicationMode;
 use crate::document::{DocumentStore, LeaderResolution};
 use crate::metrics::ServerMetrics;
 
@@ -112,9 +114,14 @@ pub async fn run_replication_follower<B: StorageBackend>(
     seeds: Vec<String>,
     auth_token: Option<Vec<u8>>,
     poll_interval_ms: u64,
+    mode: ReplicationMode,
     metrics: Arc<ServerMetrics>,
 ) {
     if poll_interval_ms == 0 || seeds.is_empty() {
+        return;
+    }
+    if mode == ReplicationMode::Push {
+        run_push_follower(&store, &seeds, &auth_token, poll_interval_ms, metrics).await;
         return;
     }
     let mut connection: Option<(recolith_client::Client, String)> = None;
@@ -373,6 +380,295 @@ fn confirm_source<B: StorageBackend>(
     match store.record_replication_source(current) {
         Ok(()) => *persisted_source = Some(current),
         Err(error) => tracing::warn!(%error, "replication source persist failed"),
+    }
+}
+
+/// Reconciles per-follower push sender tasks with the catalog's follower
+/// set. Runs on the push leader: one sender per follower, restarted when
+/// the follower set changes.
+pub async fn run_push_leader<B: StorageBackend>(
+    store: Arc<DocumentStore<B>>,
+    auth_token: Option<Vec<u8>>,
+    poll_interval_ms: u64,
+    metrics: Arc<ServerMetrics>,
+) {
+    let keepalive = Duration::from_millis(poll_interval_ms.max(100));
+    let mut senders: BTreeMap<u64, tokio::task::JoinHandle<()>> = BTreeMap::new();
+    loop {
+        tokio::time::sleep(keepalive).await;
+        let Ok(snapshot) = store.catalog_snapshot() else {
+            continue;
+        };
+        let local = store.local_backend_id().get();
+        let mut wanted: BTreeMap<u64, String> = BTreeMap::new();
+        for set in snapshot.replica_sets.values() {
+            if set.leader().get() != local {
+                continue;
+            }
+            for member in set.members() {
+                if member.role() != recolith_catalog::ReplicaRole::Follower {
+                    continue;
+                }
+                let id = member.backend_id().get();
+                if id == local {
+                    continue;
+                }
+                if let Some(descriptor) = snapshot.backends.get(&member.backend_id())
+                    && !descriptor.address().is_empty()
+                {
+                    wanted.insert(id, descriptor.address().to_owned());
+                }
+            }
+        }
+        for (id, address) in wanted.clone() {
+            senders.entry(id).or_insert_with(|| {
+                tokio::spawn(run_push_sender(
+                    Arc::clone(&store),
+                    id,
+                    address,
+                    auth_token.clone(),
+                    poll_interval_ms,
+                    Arc::clone(&metrics),
+                ))
+            });
+        }
+        let vanished: Vec<u64> = senders
+            .keys()
+            .copied()
+            .filter(|id| !wanted.contains_key(id))
+            .collect();
+        for id in vanished {
+            if let Some(handle) = senders.remove(&id) {
+                handle.abort();
+            }
+        }
+    }
+}
+
+/// Pushes committed log entries to one follower.
+///
+/// The sender waits for capture notifications (or the keepalive interval),
+/// fetches entries after the follower's last acknowledged position, and
+/// pushes them. The acknowledgment doubles as the cursor report, feeding
+/// the leader's cursor map that lease quorum, write quorum, and log
+/// compaction read — acknowledgment latency is one round trip.
+async fn run_push_sender<B: StorageBackend>(
+    store: Arc<DocumentStore<B>>,
+    follower_id: u64,
+    address: String,
+    auth_token: Option<Vec<u8>>,
+    poll_interval_ms: u64,
+    metrics: Arc<ServerMetrics>,
+) {
+    let keepalive = Duration::from_millis(poll_interval_ms.max(100));
+    let mut connection = None;
+    // The sender starts once the follower has reported a cursor: the
+    // follower seeds first and reports, so every push chains from the
+    // follower's own position.
+    let mut last_sent: Option<(u64, u16)> = None;
+    let mut drain = false;
+    loop {
+        if !drain {
+            store.wait_for_push(keepalive).await;
+        }
+        drain = false;
+        let Some(&(sent_ts, sent_seq)) = last_sent.as_ref() else {
+            if let Some(&(_, ts, seq)) = store
+                .replication_follower_cursors()
+                .iter()
+                .find(|(backend, _, _)| *backend == follower_id)
+            {
+                last_sent = Some((ts, seq));
+            } else {
+                tokio::time::sleep(keepalive).await;
+            }
+            continue;
+        };
+        let Ok((head_ts, head_seq)) = store.replication_head() else {
+            continue;
+        };
+        if (head_ts, head_seq) <= (sent_ts, sent_seq) {
+            continue;
+        }
+        let Ok(entries) =
+            store.replication_entries(sent_ts, sent_seq, REPLICATION_BATCH_LIMIT as usize)
+        else {
+            continue;
+        };
+        if entries.is_empty() {
+            last_sent = Some((head_ts, head_seq));
+            continue;
+        }
+        if connection.is_none() {
+            let mut config = recolith_client::ClientConfig::new(address.clone());
+            config.auth_token = auth_token.clone();
+            match recolith_client::Client::connect(config).await {
+                Ok(client) => connection = Some(client),
+                Err(_) => {
+                    metrics.replication_error();
+                    continue;
+                }
+            }
+        }
+        let Some(client) = connection.as_mut() else {
+            continue;
+        };
+        let request = recolith_protocol::messages::ReplicationPushRequest {
+            meta: None,
+            entries: entries.clone(),
+            head_commit_ts: head_ts,
+            head_sequence: u32::from(head_seq),
+        };
+        match client.replication_push(&request).await {
+            Ok(response) => {
+                let applied = (
+                    response.commit_ts,
+                    u16::try_from(response.sequence).unwrap_or(u16::MAX),
+                );
+                // The acknowledgment doubles as the cursor report.
+                let _ = store.replication_report(follower_id, applied.0, applied.1);
+                metrics.replication_applied(entries.len() as u64);
+                last_sent = Some(applied);
+                if entries.len() as u32 >= REPLICATION_BATCH_LIMIT {
+                    drain = true;
+                }
+            }
+            Err(error) => {
+                metrics.replication_error();
+                tracing::warn!(follower = follower_id, %error, "push delivery failed");
+                if let Some(mut closed) = connection.take() {
+                    let _ = closed.close().await;
+                }
+            }
+        }
+    }
+}
+
+/// The push-mode follower: seeds when the source is not the persisted one,
+/// reports its cursor so the leader's sender resumes from it, then idles —
+/// pushes arrive through this node's server. The loop re-reports whenever
+/// the catalog generation changes (a new leader must learn the cursor) and
+/// hands control back to the outer loop once this backend leads, which
+/// keeps the self-healing probe alive.
+async fn run_push_follower<B: StorageBackend>(
+    store: &DocumentStore<B>,
+    seeds: &[String],
+    auth_token: &Option<Vec<u8>>,
+    poll_interval_ms: u64,
+    metrics: Arc<ServerMetrics>,
+) {
+    let keepalive = Duration::from_millis(poll_interval_ms.max(100));
+    let mut persisted_source = store.replication_source().ok().flatten();
+    let mut failures = 0_u32;
+    let mut ticks_until_probe = 0_u32;
+    loop {
+        tokio::time::sleep(Duration::from_millis(replication_backoff_ms(
+            poll_interval_ms,
+            failures,
+        )))
+        .await;
+        let resolution = match store.resolve_leader() {
+            Ok(resolution) => resolution,
+            Err(error) => {
+                tracing::warn!(%error, "push follower: leader resolution failed");
+                continue;
+            }
+        };
+        if resolution == LeaderResolution::Local {
+            store.mark_replication_follower(false);
+            store.mark_read_fresh();
+            failures = 0;
+            ticks_until_probe = ticks_until_probe.saturating_sub(1);
+            if ticks_until_probe == 0 {
+                ticks_until_probe = PROBE_EVERY_TICKS;
+                if probe_rotation(store, seeds, auth_token).await {
+                    tracing::info!("adopted a newer catalog through the rotation probe");
+                }
+            }
+            continue;
+        }
+        let mut candidates = Vec::new();
+        if let LeaderResolution::Remote { address, .. } = &resolution {
+            candidates.push(address.clone());
+        }
+        for seed in seeds {
+            if !candidates.contains(seed) {
+                candidates.push(seed.clone());
+            }
+        }
+        let mut connected = None;
+        for candidate in &candidates {
+            let mut config = recolith_client::ClientConfig::new(candidate.clone());
+            config.auth_token = auth_token.clone();
+            match recolith_client::Client::connect(config).await {
+                Ok(client) => {
+                    connected = Some((client, candidate.clone()));
+                    break;
+                }
+                Err(error) => {
+                    metrics.replication_error();
+                    tracing::warn!(source = %candidate, %error, "push follower connect failed");
+                }
+            }
+        }
+        let Some((mut client, address)) = connected else {
+            failures = failures.saturating_add(1);
+            continue;
+        };
+        store.mark_replication_follower(true);
+        let source_id = store.backend_id_for_address(&address).ok().flatten();
+        let seed_needed = match (persisted_source, source_id) {
+            (Some(persisted), Some(current)) => persisted != current,
+            _ => true,
+        };
+        if seed_needed && seed_from_source(store, &mut client, &metrics).await {
+            failures = 0;
+        } else if seed_needed {
+            failures = failures.saturating_add(1);
+            failures = failures.saturating_add(1);
+            let _ = client.close().await;
+            continue;
+        }
+        if let Ok((commit_ts, sequence)) = store.replication_cursor() {
+            let report = recolith_protocol::messages::ReplicationReportRequest {
+                meta: None,
+                follower_backend_id: store.local_backend_id().get(),
+                commit_ts,
+                sequence: u32::from(sequence),
+            };
+            let _ = client.replication_report(&report).await;
+        }
+        confirm_source(store, source_id, &mut persisted_source);
+        let _ = client.close().await;
+        let mut reported_generation = store.catalog_generation().get();
+        loop {
+            store.wait_for_push(keepalive).await;
+            let generation = store.catalog_generation().get();
+            if generation != reported_generation {
+                reported_generation = generation;
+                if let LeaderResolution::Remote { address, .. } =
+                    store.resolve_leader().unwrap_or(LeaderResolution::Unknown)
+                {
+                    let mut config = recolith_client::ClientConfig::new(address);
+                    config.auth_token = auth_token.clone();
+                    if let Ok(mut client) = recolith_client::Client::connect(config).await {
+                        if let Ok((commit_ts, sequence)) = store.replication_cursor() {
+                            let report = recolith_protocol::messages::ReplicationReportRequest {
+                                meta: None,
+                                follower_backend_id: store.local_backend_id().get(),
+                                commit_ts,
+                                sequence: u32::from(sequence),
+                            };
+                            let _ = client.replication_report(&report).await;
+                        }
+                        let _ = client.close().await;
+                    }
+                }
+            }
+            if matches!(store.resolve_leader(), Ok(LeaderResolution::Local)) {
+                break;
+            }
+        }
     }
 }
 

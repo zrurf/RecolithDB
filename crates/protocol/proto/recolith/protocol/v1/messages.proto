@@ -595,6 +595,21 @@ message ReplicationCursorResponse {
   uint32 sequence = 2;
 }
 
+// Leader-initiated replication: the leader pushes committed log entries to
+// a follower instead of waiting for its poll. The response carries the
+// follower's applied cursor, which doubles as the cursor report.
+message ReplicationPushRequest {
+  RequestMeta meta = 1;
+  repeated ReplicationEntry entries = 2;
+  uint64 head_commit_ts = 3;
+  uint32 head_sequence = 4;
+}
+
+message ReplicationPushResponse {
+  uint64 commit_ts = 1;
+  uint32 sequence = 2;
+}
+
 message ClusterBackend {
   uint64 backend_id = 1;
   string name = 2;

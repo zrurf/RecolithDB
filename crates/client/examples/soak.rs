@@ -82,6 +82,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let address = listener.local_addr()?;
     let endpoint = address.to_string();
+    let follower_listener = TcpListener::bind("127.0.0.1:0").await?;
+    let follower_address = follower_listener.local_addr()?.to_string();
 
     // `SOAK_FOLLOWER=1` replicates the workload to a second node so the
     // numbers include the replication capture and apply costs. The follower
@@ -89,6 +91,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     // `SOAK_WRITE_QUORUM=1` the leader also waits for the follower's cursor
     // before acknowledging writes.
     let follower_active = env_flag("SOAK_FOLLOWER");
+    let push_mode = env_flag("SOAK_MODE_PUSH");
     let build_catalog = || {
         let catalog = recolith_testkit::game_catalog();
         if follower_active {
@@ -103,7 +106,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                 .register_backend(recolith_catalog::BackendDescriptor::new(
                     recolith_common::BackendId::new(2),
                     "soak-follower",
-                    "127.0.0.1:0",
+                    follower_address.clone(),
                 ))
                 .expect("backend");
             catalog
@@ -136,7 +139,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     );
     let config = ServerConfig::new(address);
     let metrics = config.metrics();
-    let server = tokio::spawn(serve(listener, config, store));
+    let server = tokio::spawn(serve(listener, config, Arc::clone(&store)));
 
     if follower_active {
         let follower_dir = bench_dir("soak-fjall-follower");
@@ -145,11 +148,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             DocumentStore::new(Arc::new(build_catalog()), follower_backend)
                 .with_local_backend_id(recolith_common::BackendId::new(2)),
         );
-        let follower_listener = TcpListener::bind("127.0.0.1:0").await?;
-        let follower_address = follower_listener.local_addr()?;
         tokio::spawn(serve(
             follower_listener,
-            ServerConfig::new(follower_address),
+            ServerConfig::new(follower_address.parse().expect("follower addr")),
             Arc::clone(&follower_store),
         ));
         tokio::spawn(recolith_server::run_replication_follower(
@@ -157,8 +158,21 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             vec![endpoint.clone()],
             None,
             env_u64("SOAK_POLL_MS", 500),
+            if push_mode {
+                recolith_server::ReplicationMode::Push
+            } else {
+                recolith_server::ReplicationMode::Pull
+            },
             Arc::new(ServerMetrics::new()),
         ));
+        if push_mode {
+            tokio::spawn(recolith_server::run_push_leader(
+                Arc::clone(&store),
+                None,
+                env_u64("SOAK_POLL_MS", 500),
+                Arc::new(ServerMetrics::new()),
+            ));
+        }
         println!("follower: {}", follower_address);
     }
 
@@ -262,7 +276,14 @@ async fn worker_load(
                     written += 1;
                 }
             }
-            Err(ClientError::Server { .. }) => samples.errors += 1,
+            Err(ClientError::Server {
+                status, message, ..
+            }) => {
+                if samples.errors < 3 {
+                    eprintln!("diag: status={status} {message}");
+                }
+                samples.errors += 1;
+            }
             Err(_) => {
                 samples.errors += 1;
                 break;

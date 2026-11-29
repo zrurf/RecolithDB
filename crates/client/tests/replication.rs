@@ -19,7 +19,7 @@ use recolith_protocol::messages::{
 use recolith_schema::{Field, RecordSchema, Type};
 use recolith_server::{
     DocumentError, DocumentStore, DocumentWrite, FragmentWriteRequest, ServerConfig, ServerMetrics,
-    run_lease_heartbeat, run_lease_monitor, run_replication_follower, serve,
+    run_lease_heartbeat, run_lease_monitor, run_push_leader, run_replication_follower, serve,
 };
 use tokio::net::TcpListener;
 
@@ -161,6 +161,7 @@ async fn follower_replicates_leader_data() {
         vec![address_a.clone()],
         None,
         50,
+        Default::default(),
         Arc::new(ServerMetrics::new()),
     ));
 
@@ -309,6 +310,7 @@ async fn follower_catches_up_under_load() {
         vec![address_a.clone()],
         None,
         20,
+        Default::default(),
         Arc::new(ServerMetrics::new()),
     ));
 
@@ -482,6 +484,7 @@ async fn catalog_snapshot_replicates_to_follower() {
         vec![address_a.clone()],
         None,
         50,
+        Default::default(),
         Arc::new(ServerMetrics::new()),
     ));
 
@@ -708,6 +711,7 @@ async fn follower_converges_to_promoted_leader_after_failover() {
         vec![address_a.clone()],
         None,
         30,
+        Default::default(),
         Arc::new(ServerMetrics::new()),
     ));
     tokio::spawn(run_lease_monitor(
@@ -727,6 +731,7 @@ async fn follower_converges_to_promoted_leader_after_failover() {
         vec![address_a.clone(), address_b.clone()],
         None,
         30,
+        Default::default(),
         Arc::new(ServerMetrics::new()),
     ));
 
@@ -872,6 +877,7 @@ async fn worker_reseeds_after_missed_data() {
         vec![address_a.clone()],
         None,
         50,
+        Default::default(),
         Arc::new(ServerMetrics::new()),
     ));
 
@@ -1024,6 +1030,7 @@ async fn three_node_fjall_failover_soak() {
         vec![address_a.clone()],
         None,
         30,
+        Default::default(),
         Arc::new(ServerMetrics::new()),
     ));
     tokio::spawn(run_lease_monitor(
@@ -1041,6 +1048,7 @@ async fn three_node_fjall_failover_soak() {
         vec![address_a.clone(), address_b.clone()],
         None,
         30,
+        Default::default(),
         Arc::new(ServerMetrics::new()),
     ));
 
@@ -1204,6 +1212,7 @@ async fn worker_restart_resumes_without_reseeding() {
         vec![address_a.clone()],
         None,
         20,
+        Default::default(),
         Arc::clone(&metrics1),
     ));
 
@@ -1244,6 +1253,7 @@ async fn worker_restart_resumes_without_reseeding() {
         vec![address_a.clone()],
         None,
         20,
+        Default::default(),
         Arc::clone(&metrics2),
     ));
     wait_for_document(&follower, 5).await;
@@ -1293,6 +1303,7 @@ async fn follower_reads_reject_past_the_staleness_bound() {
         vec![address_a.clone()],
         None,
         20,
+        Default::default(),
         Arc::new(ServerMetrics::new()),
     ));
 
@@ -1446,6 +1457,7 @@ async fn lease_quorum_fences_partitioned_leader_in_failover() {
         vec![address_a.clone()],
         None,
         30,
+        Default::default(),
         Arc::new(ServerMetrics::new()),
     ));
     tokio::spawn(run_lease_monitor(
@@ -1463,6 +1475,7 @@ async fn lease_quorum_fences_partitioned_leader_in_failover() {
         vec![address_a.clone(), address_b.clone()],
         None,
         30,
+        Default::default(),
         Arc::new(ServerMetrics::new()),
     ));
 
@@ -1601,6 +1614,7 @@ async fn worker_seeds_from_an_empty_leader() {
         vec![address_a.clone()],
         None,
         20,
+        Default::default(),
         Arc::new(ServerMetrics::new()),
     ));
     tokio::time::sleep(Duration::from_millis(200)).await;
@@ -1667,6 +1681,7 @@ async fn partitioned_leader_self_heals_through_the_rotation_probe() {
         vec![address_b.clone(), address_c.clone()],
         None,
         30,
+        Default::default(),
         Arc::new(ServerMetrics::new()),
     ));
     let mut config_b = ServerConfig::new(address_b.parse().expect("addr b"));
@@ -1677,6 +1692,7 @@ async fn partitioned_leader_self_heals_through_the_rotation_probe() {
         vec![address_a.clone()],
         None,
         30,
+        Default::default(),
         Arc::new(ServerMetrics::new()),
     ));
     tokio::spawn(run_lease_monitor(
@@ -1694,6 +1710,7 @@ async fn partitioned_leader_self_heals_through_the_rotation_probe() {
         vec![address_a.clone(), address_b.clone()],
         None,
         30,
+        Default::default(),
         Arc::new(ServerMetrics::new()),
     ));
 
@@ -1818,6 +1835,7 @@ async fn write_quorum_awaits_follower_acknowledgment() {
         vec![address_a.clone()],
         None,
         20,
+        Default::default(),
         Arc::new(ServerMetrics::new()),
     ));
 
@@ -1875,6 +1893,7 @@ async fn write_quorum_times_out_without_a_majority() {
         vec![address_a.clone()],
         None,
         20,
+        Default::default(),
         Arc::new(ServerMetrics::new()),
     ));
     worker.abort();
@@ -1968,6 +1987,7 @@ async fn vote_round_defers_the_lagging_follower_to_the_caught_up_one() {
         vec![address_a.clone()],
         None,
         30,
+        Default::default(),
         Arc::new(ServerMetrics::new()),
     ));
     tokio::spawn(run_lease_monitor(
@@ -1987,6 +2007,7 @@ async fn vote_round_defers_the_lagging_follower_to_the_caught_up_one() {
         vec![address_a.clone()],
         None,
         30,
+        Default::default(),
         Arc::new(ServerMetrics::new()),
     ));
     tokio::spawn(run_lease_monitor(
@@ -2056,4 +2077,71 @@ async fn vote_round_defers_the_lagging_follower_to_the_caught_up_one() {
     );
 
     heartbeat.abort();
+}
+
+#[tokio::test]
+async fn push_mode_replicates_and_resolves_quorum_at_round_trip() {
+    let listener_a = TcpListener::bind("127.0.0.1:0").await.expect("bind a");
+    let listener_b = TcpListener::bind("127.0.0.1:0").await.expect("bind b");
+    let address_a = listener_a.local_addr().expect("address a").to_string();
+    let address_b = listener_b.local_addr().expect("address b").to_string();
+
+    let leader = Arc::new(
+        DocumentStore::new(
+            Arc::new(triple_catalog(&address_a, &address_b, &address_b)),
+            Arc::new(MemoryBackend::new()),
+        )
+        .with_local_backend_id(BackendId::new(1))
+        .with_write_quorum(true)
+        .with_write_quorum_timeout(Duration::from_secs(5)),
+    );
+    let node_b = Arc::new(
+        DocumentStore::new(
+            Arc::new(triple_catalog(&address_a, &address_b, &address_b)),
+            Arc::new(MemoryBackend::new()),
+        )
+        .with_local_backend_id(BackendId::new(2)),
+    );
+    tokio::spawn(serve(
+        listener_a,
+        ServerConfig::new(address_a.parse().expect("addr a")),
+        Arc::clone(&leader),
+    ));
+    tokio::spawn(serve(
+        listener_b,
+        ServerConfig::new(address_b.parse().expect("addr b")),
+        Arc::clone(&node_b),
+    ));
+    // Push leader: the sender reconciles followers from the catalog.
+    tokio::spawn(run_push_leader(
+        Arc::clone(&leader),
+        None,
+        30,
+        Arc::new(ServerMetrics::new()),
+    ));
+    // Push follower: seeds once, reports its cursor, then receives pushes
+    // through its server — no polling.
+    tokio::spawn(run_replication_follower(
+        Arc::clone(&node_b),
+        vec![address_a.clone()],
+        None,
+        30,
+        recolith_server::ReplicationMode::Push,
+        Arc::new(ServerMetrics::new()),
+    ));
+
+    // Quorum writes resolve from the push acknowledgments at round-trip
+    // latency, and every record is already visible on the follower.
+    let mut client = Client::connect(ClientConfig::new(address_a.clone()))
+        .await
+        .expect("leader client");
+    for player in 1..=5_u64 {
+        client
+            .document_put(&profile_put(player))
+            .await
+            .expect("quorum write");
+    }
+    wait_for_document(&node_b, 5).await;
+
+    client.close().await.expect("close");
 }

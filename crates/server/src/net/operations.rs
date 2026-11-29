@@ -30,11 +30,12 @@ use recolith_protocol::messages::{
     ExplainFilter, ExplainFilterOp, ExplainIndex, ExplainKeyFilter, ExplainOrder, ExplainRequest,
     ExplainResponse, ExplainScanPlan, FragmentVersion, QueryRequest, QueryResponse,
     ReplicationCursorRequest, ReplicationCursorResponse, ReplicationFetchRequest,
-    ReplicationFetchResponse, ReplicationReportRequest, ReplicationReportResponse, RequestMeta,
-    WorkflowCancelRequest, WorkflowDefinition, WorkflowExecutionMode, WorkflowListRequest,
-    WorkflowListResponse, WorkflowRecord, WorkflowResolveRequest, WorkflowResolveResponse,
-    WorkflowStartRequest, WorkflowStartResponse, WorkflowStatusRequest, WorkflowStatusResponse,
-    WorkflowSummary, describe_collection_request, explain_response, opcode, status, value,
+    ReplicationFetchResponse, ReplicationPushRequest, ReplicationPushResponse,
+    ReplicationReportRequest, ReplicationReportResponse, RequestMeta, WorkflowCancelRequest,
+    WorkflowDefinition, WorkflowExecutionMode, WorkflowListRequest, WorkflowListResponse,
+    WorkflowRecord, WorkflowResolveRequest, WorkflowResolveResponse, WorkflowStartRequest,
+    WorkflowStartResponse, WorkflowStatusRequest, WorkflowStatusResponse, WorkflowSummary,
+    describe_collection_request, explain_response, opcode, status, value,
 };
 use recolith_query::error::QueryError;
 use recolith_query::{
@@ -574,6 +575,37 @@ pub(crate) fn replication_report<B: StorageBackend>(
 
     Ok(OperationResponse {
         opcode: opcode::REPLICATE_REPORT,
+        payload: response.encode_to_vec(),
+        diagnostics: diagnostics(request.meta.as_ref()),
+    })
+}
+
+/// Installs a leader-pushed replication batch and reports the applied
+/// cursor, which doubles as the cursor report in push mode. The applied
+/// position also drives bounded-staleness freshness.
+pub(crate) fn replication_push<B: StorageBackend>(
+    store: &DocumentStore<B>,
+    principal: &Principal,
+    request: ReplicationPushRequest,
+) -> Result<OperationResponse, OperationError> {
+    check_meta(store, request.meta.as_ref())?;
+    require_admin(principal, "*", "*")?;
+    store
+        .replicate_apply(&request.entries)
+        .map_err(map_document)?;
+    let (commit_ts, sequence) = store.replication_cursor().map_err(map_document)?;
+    if (commit_ts, u32::from(sequence)) >= (request.head_commit_ts, request.head_sequence) {
+        store.mark_read_fresh();
+    } else {
+        store.mark_read_stale();
+    }
+    let response = ReplicationPushResponse {
+        commit_ts,
+        sequence: u32::from(sequence),
+    };
+
+    Ok(OperationResponse {
+        opcode: opcode::REPLICATE_PUSH,
         payload: response.encode_to_vec(),
         diagnostics: diagnostics(request.meta.as_ref()),
     })
