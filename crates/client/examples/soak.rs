@@ -171,6 +171,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                 None,
                 env_u64("SOAK_POLL_MS", 500),
                 Arc::new(ServerMetrics::new()),
+                Arc::new(std::sync::atomic::AtomicBool::new(false)),
             ));
         }
         println!("follower: {}", follower_address);

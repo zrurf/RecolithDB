@@ -204,12 +204,14 @@ async fn run_backend<B: StorageBackend>(
             "replication follower running"
         );
     }
+    let push_stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let push_leader = if config.replication.mode == ReplicationMode::Push {
         Some(tokio::spawn(run_push_leader(
             Arc::clone(&store),
             server_config.auth_token.clone(),
             config.replication.poll_interval_ms,
             Arc::clone(&metrics),
+            Arc::clone(&push_stop),
         )))
     } else {
         None
@@ -246,6 +248,7 @@ async fn run_backend<B: StorageBackend>(
         follower.abort();
     }
     if let Some(push_leader) = push_leader {
+        push_stop.store(true, std::sync::atomic::Ordering::Relaxed);
         push_leader.abort();
     }
     lease_heartbeat.abort();

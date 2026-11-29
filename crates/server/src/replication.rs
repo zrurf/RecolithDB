@@ -44,6 +44,11 @@ const PROBE_EVERY_TICKS: u32 = 10;
 
 /// Entries fetched per incremental or seed request.
 const REPLICATION_BATCH_LIMIT: u32 = 500;
+/// Idle ticks between push-follower cursor re-reports to the candidates:
+/// the discovery path for a rotated leader and the pull fallback when
+/// pushes stall. At the default 500 ms keepalive this re-reports every
+/// 5 seconds.
+const REPORT_FALLBACK_TICKS: u32 = 10;
 
 /// Probes the configured seeds for a catalog generation newer than the
 /// local one and adopts the newer snapshot.
@@ -121,7 +126,8 @@ pub async fn run_replication_follower<B: StorageBackend>(
         return;
     }
     if mode == ReplicationMode::Push {
-        run_push_follower(&store, &seeds, &auth_token, poll_interval_ms, metrics).await;
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        run_push_follower(&store, &seeds, &auth_token, poll_interval_ms, stop, metrics).await;
         return;
     }
     let mut connection: Option<(recolith_client::Client, String)> = None;
@@ -391,10 +397,19 @@ pub async fn run_push_leader<B: StorageBackend>(
     auth_token: Option<Vec<u8>>,
     poll_interval_ms: u64,
     metrics: Arc<ServerMetrics>,
+    stop: Arc<std::sync::atomic::AtomicBool>,
 ) {
+    use std::sync::atomic::Ordering;
+
     let keepalive = Duration::from_millis(poll_interval_ms.max(100));
     let mut senders: BTreeMap<u64, tokio::task::JoinHandle<()>> = BTreeMap::new();
     loop {
+        if stop.load(Ordering::Relaxed) {
+            for (_, handle) in std::mem::take(&mut senders) {
+                handle.abort();
+            }
+            return;
+        }
         tokio::time::sleep(keepalive).await;
         let Ok(snapshot) = store.catalog_snapshot() else {
             continue;
@@ -428,6 +443,7 @@ pub async fn run_push_leader<B: StorageBackend>(
                     address,
                     auth_token.clone(),
                     poll_interval_ms,
+                    Arc::clone(&stop),
                     Arc::clone(&metrics),
                 ))
             });
@@ -458,8 +474,11 @@ async fn run_push_sender<B: StorageBackend>(
     address: String,
     auth_token: Option<Vec<u8>>,
     poll_interval_ms: u64,
+    stop: Arc<std::sync::atomic::AtomicBool>,
     metrics: Arc<ServerMetrics>,
 ) {
+    use std::sync::atomic::Ordering;
+
     let keepalive = Duration::from_millis(poll_interval_ms.max(100));
     let mut connection = None;
     // The sender starts once the follower has reported a cursor: the
@@ -472,9 +491,21 @@ async fn run_push_sender<B: StorageBackend>(
             store.wait_for_push(keepalive).await;
         }
         drain = false;
+        if stop.load(Ordering::Relaxed) {
+            return;
+        }
+        // A sender only runs while its node still believes it leads. When
+        // the catalog says otherwise — a self-healed partitioned leader
+        // adopting the promoted follower's snapshot, or a demotion — the
+        // sender exits and the leader reconciler restarts it if leadership
+        // returns. This stops lease renewals from a partitioned leader so
+        // the followers' monitors can promote.
+        if !matches!(store.resolve_leader(), Ok(LeaderResolution::Local)) {
+            return;
+        }
         let Some(&(sent_ts, sent_seq)) = last_sent.as_ref() else {
-            if let Some(&(_, ts, seq)) = store
-                .replication_follower_cursors()
+            let cursors = store.replication_follower_cursors();
+            if let Some(&(_, ts, seq)) = cursors
                 .iter()
                 .find(|(backend, _, _)| *backend == follower_id)
             {
@@ -544,6 +575,55 @@ async fn run_push_sender<B: StorageBackend>(
     }
 }
 
+/// Reports the local cursor to the first reachable candidate.
+///
+/// Returns the candidate that rejected the cursor with `MISSED_DATA`: that
+/// source has compacted past the local position, so the follower must
+/// re-seed from it instead of reporting.
+///
+/// Push-mode followers re-report periodically: after a rotation the new
+/// leader must learn the cursor before its sender can resume, and the
+/// follower's own catalog only learns about the rotation from the snapshot
+/// that push delivers — so the re-report cannot wait for the generation to
+/// change. It is also the pull fallback when pushes stall.
+async fn report_cursor_to_candidates<B: StorageBackend>(
+    store: &DocumentStore<B>,
+    candidates: &[String],
+    auth_token: &Option<Vec<u8>>,
+) -> Option<String> {
+    let Ok((commit_ts, sequence)) = store.replication_cursor() else {
+        return None;
+    };
+    for candidate in candidates {
+        let mut config = recolith_client::ClientConfig::new(candidate.clone());
+        config.auth_token = auth_token.clone();
+        let mut client = match recolith_client::Client::connect(config).await {
+            Ok(client) => client,
+            Err(_) => continue,
+        };
+        let report = recolith_protocol::messages::ReplicationReportRequest {
+            meta: None,
+            follower_backend_id: store.local_backend_id().get(),
+            commit_ts,
+            sequence: u32::from(sequence),
+        };
+        let outcome = client.replication_report(&report).await;
+        let _ = client.close().await;
+        match outcome {
+            Ok(_) => return None,
+            Err(ClientError::Server {
+                status: recolith_protocol::messages::status::MISSED_DATA,
+                ..
+            }) => {
+                return Some(candidate.clone());
+            }
+            Err(_) => continue,
+        }
+    }
+
+    None
+}
+
 /// The push-mode follower: seeds when the source is not the persisted one,
 /// reports its cursor so the leader's sender resumes from it, then idles —
 /// pushes arrive through this node's server. The loop re-reports whenever
@@ -555,13 +635,19 @@ async fn run_push_follower<B: StorageBackend>(
     seeds: &[String],
     auth_token: &Option<Vec<u8>>,
     poll_interval_ms: u64,
+    stop: Arc<std::sync::atomic::AtomicBool>,
     metrics: Arc<ServerMetrics>,
 ) {
+    use std::sync::atomic::Ordering;
+
     let keepalive = Duration::from_millis(poll_interval_ms.max(100));
     let mut persisted_source = store.replication_source().ok().flatten();
     let mut failures = 0_u32;
     let mut ticks_until_probe = 0_u32;
     loop {
+        if stop.load(Ordering::Relaxed) {
+            return;
+        }
         tokio::time::sleep(Duration::from_millis(replication_backoff_ms(
             poll_interval_ms,
             failures,
@@ -625,7 +711,6 @@ async fn run_push_follower<B: StorageBackend>(
             failures = 0;
         } else if seed_needed {
             failures = failures.saturating_add(1);
-            failures = failures.saturating_add(1);
             let _ = client.close().await;
             continue;
         }
@@ -641,25 +726,65 @@ async fn run_push_follower<B: StorageBackend>(
         confirm_source(store, source_id, &mut persisted_source);
         let _ = client.close().await;
         let mut reported_generation = store.catalog_generation().get();
+        let mut ticks_since_report = 0_u32;
         loop {
+            if stop.load(Ordering::Relaxed) {
+                return;
+            }
             store.wait_for_push(keepalive).await;
+            ticks_since_report += 1;
             let generation = store.catalog_generation().get();
             if generation != reported_generation {
                 reported_generation = generation;
+                ticks_since_report = 0;
                 if let LeaderResolution::Remote { address, .. } =
                     store.resolve_leader().unwrap_or(LeaderResolution::Unknown)
                 {
-                    let mut config = recolith_client::ClientConfig::new(address);
+                    report_cursor_to_candidates(store, std::slice::from_ref(&address), auth_token)
+                        .await;
+                }
+            }
+            if ticks_since_report >= REPORT_FALLBACK_TICKS {
+                // The catalog's leader may have rotated without this
+                // catalog noticing yet: re-report to every registered
+                // member so the new leader's sender learns the cursor. A
+                // member that rejected the cursor with MISSED_DATA has
+                // compacted past it — re-seed from that member, exactly as
+                // the pull path does.
+                ticks_since_report = 0;
+                let mut fallback = candidates.clone();
+                if let Ok(snapshot) = store.catalog_snapshot() {
+                    let local = store.local_backend_id().get();
+                    for descriptor in snapshot.backends.values() {
+                        let address = descriptor.address();
+                        if descriptor.backend_id().get() != local
+                            && !address.is_empty()
+                            && !fallback.contains(&address.to_owned())
+                        {
+                            fallback.push(address.to_owned());
+                        }
+                    }
+                }
+                if let Some(source) =
+                    report_cursor_to_candidates(store, &fallback, auth_token).await
+                {
+                    let mut config = recolith_client::ClientConfig::new(source.clone());
                     config.auth_token = auth_token.clone();
                     if let Ok(mut client) = recolith_client::Client::connect(config).await {
-                        if let Ok((commit_ts, sequence)) = store.replication_cursor() {
-                            let report = recolith_protocol::messages::ReplicationReportRequest {
-                                meta: None,
-                                follower_backend_id: store.local_backend_id().get(),
-                                commit_ts,
-                                sequence: u32::from(sequence),
-                            };
-                            let _ = client.replication_report(&report).await;
+                        if seed_from_source(store, &mut client, &metrics).await {
+                            persisted_source = store.backend_id_for_address(&source).ok().flatten();
+                            failures = 0;
+                            reported_generation = store.catalog_generation().get();
+                            if let Ok((commit_ts, sequence)) = store.replication_cursor() {
+                                let report =
+                                    recolith_protocol::messages::ReplicationReportRequest {
+                                        meta: None,
+                                        follower_backend_id: store.local_backend_id().get(),
+                                        commit_ts,
+                                        sequence: u32::from(sequence),
+                                    };
+                                let _ = client.replication_report(&report).await;
+                            }
                         }
                         let _ = client.close().await;
                     }

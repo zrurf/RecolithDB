@@ -2118,6 +2118,7 @@ async fn push_mode_replicates_and_resolves_quorum_at_round_trip() {
         None,
         30,
         Arc::new(ServerMetrics::new()),
+        Arc::new(std::sync::atomic::AtomicBool::new(false)),
     ));
     // Push follower: seeds once, reports its cursor, then receives pushes
     // through its server — no polling.
@@ -2144,4 +2145,206 @@ async fn push_mode_replicates_and_resolves_quorum_at_round_trip() {
     wait_for_document(&node_b, 5).await;
 
     client.close().await.expect("close");
+}
+
+#[tokio::test]
+async fn push_mode_fails_over_and_reconverges() {
+    let listener_a = TcpListener::bind("127.0.0.1:0").await.expect("bind a");
+    let listener_b = TcpListener::bind("127.0.0.1:0").await.expect("bind b");
+    let listener_c = TcpListener::bind("127.0.0.1:0").await.expect("bind c");
+    let address_a = listener_a.local_addr().expect("address a").to_string();
+    let address_b = listener_b.local_addr().expect("address b").to_string();
+    let address_c = listener_c.local_addr().expect("address c").to_string();
+
+    let leader_store = Arc::new(
+        DocumentStore::new(
+            Arc::new(triple_catalog(&address_a, &address_b, &address_c)),
+            Arc::new(MemoryBackend::new()),
+        )
+        .with_local_backend_id(BackendId::new(1)),
+    );
+    let node_b = Arc::new(
+        DocumentStore::new(
+            Arc::new(triple_catalog(&address_a, &address_b, &address_c)),
+            Arc::new(MemoryBackend::new()),
+        )
+        .with_local_backend_id(BackendId::new(2)),
+    );
+    let node_c = Arc::new(
+        DocumentStore::new(
+            Arc::new(triple_catalog(&address_a, &address_b, &address_c)),
+            Arc::new(MemoryBackend::new()),
+        )
+        .with_local_backend_id(BackendId::new(3)),
+    );
+
+    let serve_a = tokio::spawn(serve(
+        listener_a,
+        ServerConfig::new(address_a.parse().expect("addr a")),
+        Arc::clone(&leader_store),
+    ));
+    let heartbeat = tokio::spawn(run_lease_heartbeat(
+        Arc::clone(&leader_store),
+        1,
+        2,
+        Arc::new(ServerMetrics::new()),
+    ));
+    // Every node runs the push leader task: only the current leader's
+    // reconcile spawns senders, so after promotion node B's takes over.
+    // Node A also runs its worker: the probe adopts the promoted follower's
+    // catalog, which flips the resolution and stops A's senders from
+    // renewing the lease across the failure. The stop flag models a process
+    // death: every task on A halts, so the followers' leases can expire.
+    let stop_a = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let stop_b = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let stop_c = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    for (store, stop) in [
+        (&leader_store, &stop_a),
+        (&node_b, &stop_b),
+        (&node_c, &stop_c),
+    ] {
+        tokio::spawn(run_push_leader(
+            Arc::clone(store),
+            None,
+            30,
+            Arc::new(ServerMetrics::new()),
+            Arc::clone(stop),
+        ));
+    }
+    tokio::spawn(run_replication_follower(
+        Arc::clone(&leader_store),
+        vec![address_b.clone(), address_c.clone()],
+        None,
+        30,
+        recolith_server::ReplicationMode::Push,
+        Arc::new(ServerMetrics::new()),
+    ));
+    let mut config_b = ServerConfig::new(address_b.parse().expect("addr b"));
+    config_b.leader_proxy = Some(address_a.clone());
+    let serve_b = tokio::spawn(serve(listener_b, config_b, Arc::clone(&node_b)));
+    tokio::spawn(run_replication_follower(
+        Arc::clone(&node_b),
+        vec![address_a.clone()],
+        None,
+        30,
+        recolith_server::ReplicationMode::Push,
+        Arc::new(ServerMetrics::new()),
+    ));
+    tokio::spawn(run_lease_monitor(
+        Arc::clone(&node_b),
+        1,
+        true,
+        None,
+        Arc::new(ServerMetrics::new()),
+    ));
+    let mut config_c = ServerConfig::new(address_c.parse().expect("addr c"));
+    config_c.leader_proxy = Some(address_a.clone());
+    let serve_c = tokio::spawn(serve(listener_c, config_c, Arc::clone(&node_c)));
+    tokio::spawn(run_replication_follower(
+        Arc::clone(&node_c),
+        vec![address_a.clone()],
+        None,
+        30,
+        recolith_server::ReplicationMode::Push,
+        Arc::new(ServerMetrics::new()),
+    ));
+
+    let mut leader_client = Client::connect(ClientConfig::new(address_a.clone()))
+        .await
+        .expect("leader client");
+    for player in 1..=5_u64 {
+        leader_client
+            .document_put(&profile_put(player))
+            .await
+            .expect("leader put");
+    }
+    wait_for_document(&node_b, 5).await;
+    wait_for_document(&node_c, 5).await;
+
+    // Node A fails: the process dies — listener, heartbeat, senders, and
+    // worker all halt so the followers' leases can expire.
+    stop_a.store(true, std::sync::atomic::Ordering::Relaxed);
+    serve_a.abort();
+    heartbeat.abort();
+    let _ = leader_client.close().await;
+
+    let mut promoted_backend = 0_u64;
+    for _ in 0..200 {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        for (backend, store) in [(2_u64, &node_b), (3_u64, &node_c)] {
+            let leads = store
+                .catalog_snapshot()
+                .expect("snapshot")
+                .replica_sets
+                .get(&BucketId::new(1))
+                .map(|set| set.leader() == BackendId::new(backend))
+                .unwrap_or(false);
+            if leads {
+                promoted_backend = backend;
+                break;
+            }
+        }
+        if promoted_backend != 0 {
+            break;
+        }
+    }
+    assert!(
+        promoted_backend != 0,
+        "neither follower auto-promoted within the timeout"
+    );
+    let promoted_address = if promoted_backend == 2 {
+        address_b.clone()
+    } else {
+        address_c.clone()
+    };
+    let follower_store = if promoted_backend == 2 {
+        &node_c
+    } else {
+        &node_b
+    };
+
+    let mut promoted_client = Client::connect(ClientConfig::new(promoted_address.clone()))
+        .await
+        .expect("promoted client");
+    for player in 6..=8_u64 {
+        promoted_client
+            .document_put(&profile_put(player))
+            .await
+            .expect("write on promoted leader");
+    }
+
+    let mut converged = false;
+    for _ in 0..200 {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let leads = follower_store
+            .catalog_snapshot()
+            .expect("snapshot")
+            .replica_sets
+            .get(&BucketId::new(1))
+            .map(|set| set.leader() == BackendId::new(promoted_backend))
+            .unwrap_or(false);
+        let has_post = follower_store
+            .bucket_get(
+                BucketId::new(1),
+                PartitionId::new(0),
+                FragmentId::new(1),
+                &document_key(8),
+                b"",
+            )
+            .expect("read follower")
+            .is_some();
+        if leads && has_post {
+            converged = true;
+            break;
+        }
+    }
+    assert!(
+        converged,
+        "the remaining follower never converged on the promoted leader"
+    );
+
+    promoted_client.close().await.expect("close promoted");
+    serve_b.abort();
+    serve_c.abort();
+    heartbeat.abort();
 }
