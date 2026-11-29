@@ -963,6 +963,14 @@ fn soak_bucket_len(store: &DocumentStore<recolith_backend_fjall::FjallBackend>) 
 
 #[tokio::test]
 async fn three_node_fjall_failover_soak() {
+    run_fjall_failover_soak(recolith_server::ReplicationMode::Pull).await;
+}
+
+/// The three-node fjall failover soak, parameterized by delivery mode:
+/// sustained writes, leader failure, auto-promotion, follower convergence
+/// with pre- and post-failover data intact, and the old leader's restart
+/// documenting its stale catalog and divergent data.
+async fn run_fjall_failover_soak(mode: recolith_server::ReplicationMode) {
     let dir_a = SoakDir::new("soak-a");
     let dir_b = SoakDir::new("soak-b");
     let dir_c = SoakDir::new("soak-c");
@@ -1030,7 +1038,7 @@ async fn three_node_fjall_failover_soak() {
         vec![address_a.clone()],
         None,
         30,
-        Default::default(),
+        mode,
         Arc::new(ServerMetrics::new()),
     ));
     tokio::spawn(run_lease_monitor(
@@ -1048,9 +1056,22 @@ async fn three_node_fjall_failover_soak() {
         vec![address_a.clone(), address_b.clone()],
         None,
         30,
-        Default::default(),
+        mode,
         Arc::new(ServerMetrics::new()),
     ));
+    if matches!(mode, recolith_server::ReplicationMode::Push) {
+        // Push senders run wherever the catalog says the node leads; after
+        // promotion node B's reconcile takes over delivery to node C.
+        for store in [&leader_store, &node_b, &node_c] {
+            tokio::spawn(run_push_leader(
+                Arc::clone(store),
+                None,
+                30,
+                Arc::new(ServerMetrics::new()),
+                Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            ));
+        }
+    }
 
     // Sustained writes through the leader replicate to both followers.
     let mut leader_client = Client::connect(ClientConfig::new(address_a.clone()))
@@ -1070,9 +1091,16 @@ async fn three_node_fjall_failover_soak() {
     heartbeat.abort();
     let _ = leader_client.close().await;
 
-    // Node B auto-promotes and serves the post-failover writes.
+    // Node B auto-promotes and serves the post-failover writes. The fjall
+    // variant allows a longer window: disk-backed apply and the vote round
+    // stretch the timeline past the memory-backend numbers.
     let mut promoted = false;
-    for _ in 0..200 {
+    let promotion_polls = if matches!(mode, recolith_server::ReplicationMode::Push) {
+        600
+    } else {
+        200
+    };
+    for _ in 0..promotion_polls {
         tokio::time::sleep(Duration::from_millis(50)).await;
         let leads = node_b
             .catalog_snapshot()
@@ -1101,7 +1129,12 @@ async fn three_node_fjall_failover_soak() {
     // Node C converges on the promoted leader with pre- and post-failover
     // data intact.
     let mut converged = false;
-    for _ in 0..200 {
+    let convergence_polls = if matches!(mode, recolith_server::ReplicationMode::Push) {
+        600
+    } else {
+        200
+    };
+    for _ in 0..convergence_polls {
         tokio::time::sleep(Duration::from_millis(50)).await;
         let leads = node_c
             .catalog_snapshot()

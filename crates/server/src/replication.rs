@@ -500,7 +500,8 @@ async fn run_push_sender<B: StorageBackend>(
         // sender exits and the leader reconciler restarts it if leadership
         // returns. This stops lease renewals from a partitioned leader so
         // the followers' monitors can promote.
-        if !matches!(store.resolve_leader(), Ok(LeaderResolution::Local)) {
+        let resolution_now = store.resolve_leader();
+        if !matches!(resolution_now, Ok(LeaderResolution::Local)) {
             return;
         }
         let Some(&(sent_ts, sent_seq)) = last_sent.as_ref() else {
