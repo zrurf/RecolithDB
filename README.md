@@ -446,6 +446,8 @@ The server process is configured with `[placement].local_backend_id` (default `0
 
 Write availability under partitions is a policy choice. By default a leader stays writable while isolated. With `[replication].require_lease_quorum` enabled, a replica leader accepts user-facing writes only while a majority of the replica set has applied its latest-but-one lease entry: followers acknowledge through their reported cursors, the previous entry gives them a full heartbeat interval to catch up, and a leader below majority rejects writes with `LEASE_LOST` (status `21`) instead of diverging from its followers. Single-member replica sets pass quorum on their own acknowledgment, and the TTL reaper and other internal repairs stay quorum-free because they only touch local state. This narrows the split-brain window to majority failure; full partition tolerance needs consensus.
 
+Push followers also self-heal through total stagnation: when neither the catalog generation nor the cursor moves across three consecutive fallback cycles, the follower re-seeds from the first reachable candidate — the seed adopts that candidate's catalog and full data, so a follower stuck on a stale catalog converges regardless of the cause. Any progress resets the stall counter.
+
 ## Offline Migration
 
 Buckets beyond the online 100,000-record / 64 MiB migration limit can be migrated while the server is stopped:

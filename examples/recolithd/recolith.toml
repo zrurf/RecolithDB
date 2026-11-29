@@ -27,3 +27,17 @@ bootstrap = "catalog.toml"
 
 # [placement]
 # local_backend_id = 0
+
+# [replication]
+# mode = "pull"                      # or "push" for leader-initiated delivery
+# leader = "127.0.0.1:7420"
+# seeds = ["127.0.0.1:7421"]         # failover discovery endpoints
+# poll_interval_ms = 500
+# max_log_entries = 1000000
+# lease_interval_secs = 5
+# lease_ttl_secs = 15
+# auto_promote = false               # promote this follower on lease expiry
+# require_lease_quorum = false       # fence a partitioned leader (LEASE_LOST)
+# require_write_quorum = false       # acknowledge writes only after majority apply
+# write_quorum_timeout_ms = 2000
+# max_read_staleness_ms = 0          # 0 = unbounded follower reads
